@@ -12,6 +12,8 @@ CXX     := clang++
 ARCH    := x86_64
 
 # Strict Kernel Flags (Prevents any user-space library conflict)
+IO80211_TARGET ?= __MAC_15_2
+
 KERNEL_COMMON_FLAGS := \
 	-mkernel \
 	-arch $(ARCH) \
@@ -25,9 +27,10 @@ KERNEL_COMMON_FLAGS := \
 	-fno-stack-protector \
 	-mno-red-zone \
 	-fstrict-aliasing \
+	-Wframe-larger-than=2048 \
 	-DKERNEL \
 	-D__APPLE__ \
-	-D__IO80211_TARGET=__MAC_26_0 \
+	-D__IO80211_TARGET=$(IO80211_TARGET) \
 	-DIO80211FAMILY_V2 \
 	-DAIRPORT_WCL \
 	-Wall -Wextra -Wno-unused-parameter \
