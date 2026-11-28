@@ -173,6 +173,7 @@ QCAPCIDevice::QCAPCIDevice()
       fTargetAwake(false),
       fVdevCreated(false),
       fPcieCap(0),
+      fSavedAspm(0),
       fL1PMSubstatesCap(0),
       fConnStage(ConnStage::Idle),
       fVdevStarted(false),
@@ -268,9 +269,10 @@ bool QCAPCIDevice::init(IOPCIDevice *pciNub, AirportQCA *driver)
     if (pcieCap) {
         UInt16 linkCtl = fPciNub->configRead16(pcieCap + 0x10);
         setDiagProp("QCALinkCtl", linkCtl);
+        fSavedAspm = (UInt16)(linkCtl & 0x3);
         if (linkCtl & 0x3) {
             fPciNub->configWrite16(pcieCap + 0x10, (UInt16)(linkCtl & ~0x3));
-            fPciNub->setProperty("QCAASPM", "disabled");
+            fPciNub->setProperty("QCAASPM", "disabled-during-boot");
         } else {
             fPciNub->setProperty("QCAASPM", "already-off");
         }
@@ -789,6 +791,27 @@ void QCAPCIDevice::applyLinkPowerPolicy()
             fPciNub->configWrite32(ctlOffset, ctl);
         }
         setDiagProp("QCAL1SSCtl", fPciNub->configRead32(ctlOffset));
+    }
+}
+
+void QCAPCIDevice::restoreLinkAspm()
+{
+    if (!fPcieCap) return;
+    UInt16 aspm = (UInt16)(fSavedAspm & 0x0003);
+    UInt16 linkCtl = fPciNub->configRead16(fPcieCap + 0x10);
+    if (aspm) {
+        UInt16 updated = (UInt16)((linkCtl & ~0x0003) | aspm);
+        if (updated != linkCtl) {
+            fPciNub->configWrite16(fPcieCap + 0x10, updated);
+        }
+        UInt16 readback = fPciNub->configRead16(fPcieCap + 0x10);
+        setDiagProp("QCAPostLinkCtl", readback);
+        const char *label = (aspm == 0x3) ? "restored-l0s-l1"
+                          : (aspm == 0x2) ? "restored-l1"
+                                          : "restored-l0s";
+        fPciNub->setProperty("QCAASPM", label);
+    } else {
+        setDiagProp("QCAPostLinkCtl", linkCtl);
     }
 }
 
@@ -1525,6 +1548,7 @@ bool QCAPCIDevice::bootFirmware()
 
     setDiagStr("QCAStartStage", "fw-ok");
     fFwRunning = true;
+    restoreLinkAspm();
     qca_info("QCA9377 firmware boot completed successfully");
     return true;
 }

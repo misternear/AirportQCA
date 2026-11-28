@@ -80,6 +80,7 @@ public:
        recorded at every stage of the bring-up and the link is kept out
        of the low-power substates while the ROM boots. */
     void applyLinkPowerPolicy();
+    void restoreLinkAspm();
     void dumpPcieState(const char *tag);
     void dumpPcieConfig(const char *tag);
     void captureCrashState(int elapsedMs);
@@ -218,6 +219,7 @@ private:
     bool             fTargetAwake;
     bool             fVdevCreated;
     UInt8            fPcieCap;
+    UInt16           fSavedAspm;
     UInt32           fL1PMSubstatesCap;
     char             fDiagTag[8];
 
