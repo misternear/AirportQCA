@@ -27,6 +27,7 @@ public:
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual IOWorkLoop* getWorkLoop() const APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
     /* Set in probe(), consumed by AirportQCA::probe/start. Not retained:
        the PCI nub outlives this provider in the registry. */

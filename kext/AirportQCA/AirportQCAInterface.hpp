@@ -47,9 +47,18 @@ class AirportQCAInterface : public IO80211InfraProtocol {
 
 public:
     bool init() APPLE_KEXT_OVERRIDE;
+    bool initWithDriver(AirportQCA *driver);
     void free() APPLE_KEXT_OVERRIDE;
     void setDriver(AirportQCA *driver) { fDriver = driver; }
+#if __IO80211_TARGET == __MAC_15_2
+    IOReturn setMacAddress(ether_addr &address) APPLE_KEXT_OVERRIDE;
+    IOReturn getWIFI_BT_5G_POLICY(apple80211_wifi_bt_5g_policy_t *) APPLE_KEXT_OVERRIDE { return kIOReturnUnsupported; }
+    IOReturn setWIFI_BT_5G_POLICY(apple80211_wifi_bt_5g_policy_t *) APPLE_KEXT_OVERRIDE { return kIOReturnUnsupported; }
+    IOReturn set6G_MODE(apple80211_6G_mode *) APPLE_KEXT_OVERRIDE { return kIOReturnUnsupported; }
+    IOReturn setWCL_LINK_STATE_UPDATE(apple80211_wcl_update_link_state *data) APPLE_KEXT_OVERRIDE;
+#else
     IOReturn setMacAddress(struct mloAddrArray &addresses) APPLE_KEXT_OVERRIDE;
+#endif
     IOReturn getHW_ADDR(apple80211_hw_mac_address *data) APPLE_KEXT_OVERRIDE;
     IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo *data) APPLE_KEXT_OVERRIDE;
 
@@ -64,11 +73,11 @@ virtual IOReturn getOP_MODE(apple80211_opmode_data *d);
 virtual IOReturn getRSSI(apple80211_rssi_data *d);
 virtual IOReturn getSUPPORTED_CHANNELS(apple80211_sup_channel_data *d);
 virtual IOReturn getGUARD_INTERVAL(apple80211_guard_interval_data*) { return kIOReturnUnsupported; }
-virtual IOReturn getMCS(apple80211_mcs_data*) { return kIOReturnUnsupported; }
+virtual IOReturn getMCS(apple80211_mcs_data *d);
 virtual IOReturn getPOWER_DEBUG_INFO(apple80211_power_debug_info*) { return kIOReturnUnsupported; }
 virtual IOReturn getHT_CAPABILITY(apple80211_ht_capability*) { return kIOReturnUnsupported; }
-virtual IOReturn getMCS_VHT(apple80211_mcs_vht_data*) { return kIOReturnUnsupported; }
-virtual IOReturn getCHANNELS_INFO(apple80211_channels_info*) { return kIOReturnUnsupported; }
+virtual IOReturn getMCS_VHT(apple80211_mcs_vht_data *d);
+virtual IOReturn getCHANNELS_INFO(apple80211_channels_info *d);
 virtual IOReturn getVHT_CAPABILITY(apple80211_vht_capability*) { return kIOReturnUnsupported; }
 virtual IOReturn getROAM_PROFILE(apple80211_roam_profile_all_bands*) { return kIOReturnUnsupported; }
 virtual IOReturn getCHIP_COUNTER_STATS(apple80211_chip_stats*) { return kIOReturnUnsupported; }
@@ -81,7 +90,7 @@ virtual IOReturn getRANGING_START(apple80211_ranging_start_request_t*) { return 
 virtual IOReturn getAWDL_RSDB_CAPS(apple80211_rsdb_capability*) { return kIOReturnUnsupported; }
 virtual IOReturn getTKO_PARAMS(apple80211_tko_params*) { return kIOReturnUnsupported; }
 virtual IOReturn getTKO_DUMP(apple80211_tko_dump*) { return kIOReturnUnsupported; }
-virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data*) { return kIOReturnUnsupported; }
+virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *d);
 virtual IOReturn getBTCOEX_PROFILE(apple80211_btcoex_profile*) { return kIOReturnUnsupported; }
 virtual IOReturn getBTCOEX_PROFILE_ACTIVE(apple80211_btcoex_profile_active_data*) { return kIOReturnUnsupported; }
 virtual IOReturn getTRAP_INFO(apple80211_trap_info_data*) { return kIOReturnUnsupported; }
@@ -93,9 +102,9 @@ virtual IOReturn getOFFLOAD_TCPKA_ENABLE(apple80211_offload_tcpka_enable_t*) { r
 virtual IOReturn getRANGING_CAPS(apple80211_ranging_capabilities_t*) { return kIOReturnUnsupported; }
 virtual IOReturn getLQM_CONFIG(apple80211_lqm_config_t*) { return kIOReturnUnsupported; }
 virtual IOReturn getTRAP_CRASHTRACER_MINI_DUMP(apple80211_trap_mini_dump_data*) { return kIOReturnUnsupported; }
-virtual IOReturn getBEACON_INFO(apple80211_beacon_info_t*) { return kIOReturnUnsupported; }
+virtual IOReturn getBEACON_INFO(apple80211_beacon_info_t *d);
 virtual IOReturn getCHIP_POWER_RANGE(apple80211_chip_power_limit*) { return kIOReturnUnsupported; }
-virtual IOReturn getNSS(apple80211_nss_data*) { return kIOReturnUnsupported; }
+virtual IOReturn getNSS(apple80211_nss_data *d);
 virtual IOReturn getCHIP_DIAGS(appl80211_chip_diags_data*) { return kIOReturnUnsupported; }
 virtual IOReturn getHP2P_CTRL(apple80211_hp2p_ctrl*) { return kIOReturnUnsupported; }
 virtual IOReturn getBSS_BLACKLIST(bss_blacklist*) { return kIOReturnUnsupported; }
@@ -109,14 +118,14 @@ virtual IOReturn getSLOW_WIFI_FEATURE_ENABLED(apple80211_slow_wifi_feature_enabl
 virtual IOReturn getTIMESYNC_INFO(apple80211_timesync_info*) { return kIOReturnUnsupported; }
 virtual IOReturn getSENSING_DATA(apple80211_sensing_data_t*) { return kIOReturnUnsupported; }
 virtual IOReturn getWCL_FW_HOT_CHANNELS(apple80211_fw_hot_channels*) { return kIOReturnUnsupported; }
-virtual IOReturn getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info*) { return kIOReturnUnsupported; }
-virtual IOReturn getWCL_BSS_INFO(apple80211_beacon_msg*) { return kIOReturnUnsupported; }
-virtual IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters*) { return kIOReturnUnsupported; }
+virtual IOReturn getWCL_LOW_LATENCY_INFO(apple80211_low_latency_info *d);
+virtual IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *d);
+virtual IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *d);
 virtual IOReturn getWCL_GET_TX_BLANKING_STATUS(unsigned int*) { return kIOReturnUnsupported; }
 virtual IOReturn getHE_COUNTERS(apple80211_he_counters_ctl*) { return kIOReturnUnsupported; }
 virtual IOReturn getRSN_XE(apple80211_rsn_xe_data*) { return kIOReturnUnsupported; }
 virtual IOReturn getSIB_COEX_STATUS(apple80211_sib_coex_status*) { return kIOReturnUnsupported; }
-virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info*) { return kIOReturnUnsupported; }
+virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *d);
 virtual IOReturn getWCL_LOW_LATENCY_INFO_STATS(apple80211_wcl_low_latency_stats*) { return kIOReturnUnsupported; }
 virtual IOReturn getWCL_BGSCAN_CACHE_RESULT(apple80211_bgscan_cached_network_data_list*) { return kIOReturnUnsupported; }
 virtual IOReturn getWCL_WNM_OFFLOAD(apple80211_wcl_wnm_offload_t*) { return kIOReturnUnsupported; }
@@ -133,14 +142,14 @@ virtual IOReturn getP2P_DEVICE_CAPABILITY(apple80211_p2p_device_capability*) { r
 virtual IOReturn getPOWERTABLE_VERSION(apple80211_powertable_version_data*) { return kIOReturnUnsupported; }
 virtual IOReturn setCIPHER_KEY(apple80211_key *d);
 virtual IOReturn setCHANNEL(apple80211_channel_data *d);
-virtual IOReturn setPOWERSAVE(apple80211_powersave_data*) { return kIOReturnUnsupported; }
+virtual IOReturn setPOWERSAVE(apple80211_powersave_data*) { return kIOReturnSuccess; }
 virtual IOReturn setTXPOWER(apple80211_txpower_data*) { return kIOReturnUnsupported; }
 virtual IOReturn setRATE(apple80211_rate_data*) { return kIOReturnUnsupported; }
 virtual IOReturn setIBSS_MODE(apple80211_network_data*) { return kIOReturnUnsupported; }
 virtual IOReturn setAP_MODE(apple80211_apmode_data*) { return kIOReturnUnsupported; }
 virtual IOReturn setIE(apple80211_ie_data*) { return kIOReturnUnsupported; }
 virtual IOReturn setWOW_TEST(apple80211_wow_test_data*) { return kIOReturnUnsupported; }
-virtual IOReturn setCLEAR_PMKSA_CACHE(void*) { return kIOReturnUnsupported; }
+virtual IOReturn setCLEAR_PMKSA_CACHE(void*) { return kIOReturnSuccess; }
 virtual IOReturn setVIRTUAL_IF_CREATE(apple80211_virt_if_create_data*) { return kIOReturnUnsupported; }
 virtual IOReturn setHT_CAPABILITY(apple80211_ht_capability*) { return kIOReturnUnsupported; }
 virtual IOReturn setOFFLOAD_ARP(apple80211_offload_arp_data*) { return kIOReturnUnsupported; }
@@ -181,16 +190,20 @@ virtual IOReturn setWCL_SET_ROAM_LOCK(apple80211_set_roam_lock*) { return kIORet
 virtual IOReturn setWCL_LEGACY_ROAM_PROFILE_CONFIG(apple80211_legacy_roam_profile_config*) { return kIOReturnUnsupported; }
 virtual IOReturn setWCL_ROAM_PROFILE_CONFIG(apple80211_roam_profile_config*) { return kIOReturnUnsupported; }
 virtual IOReturn setWCL_ROAM_USER_CACHE(apple80211_user_roam_cache*) { return kIOReturnUnsupported; }
-virtual IOReturn setWCL_SCAN_ABORT(void*) { return kIOReturnUnsupported; }
+virtual IOReturn setWCL_SCAN_ABORT(void *d);
 virtual IOReturn setWCL_REAL_TIME_MODE(apple80211_wcl_real_time_mode*) { return kIOReturnUnsupported; }
 virtual IOReturn setWCL_ARP_MODE(apple80211_wcl_arp_mode*) { return kIOReturnUnsupported; }
+#if __IO80211_TARGET == __MAC_15_2
+virtual IOReturn setWCL_JOIN_ABORT(void *d) APPLE_KEXT_OVERRIDE;
+#else
 virtual IOReturn setWCL_JOIN_ABORT(apple80211_wcl_abort_join*) { return kIOReturnUnsupported; }
+#endif
 virtual IOReturn setWCL_TRIGGER_CC(triggerCC*) { return kIOReturnUnsupported; }
 virtual IOReturn setWCL_SCAN_REQ(apple80211ScanRequest *d);
 virtual IOReturn setWCL_ASSOCIATE(apple80211AssocCandidates *request);
 virtual IOReturn setWCL_QOS_PARAMS(apple80211_wcl_qos_params*) { return kIOReturnUnsupported; }
-virtual IOReturn setWCL_LINK_UP_DONE(void*) { return kIOReturnUnsupported; }
-virtual IOReturn setWCL_SET_SCAN_HOME_AWAY_TIME(scanHomeAndAwayTime*) { return kIOReturnUnsupported; }
+virtual IOReturn setWCL_LINK_UP_DONE(void*) { return kIOReturnSuccess; }
+virtual IOReturn setWCL_SET_SCAN_HOME_AWAY_TIME(scanHomeAndAwayTime*) { return kIOReturnSuccess; }
 virtual IOReturn setVOICE_IND_STATE(apple80211_voice_ind_state*) { return kIOReturnUnsupported; }
 virtual IOReturn setRSN_XE(apple80211_rsn_xe_data*) { return kIOReturnUnsupported; }
 virtual IOReturn setMWS_ACCESSORY_POWER_LIMIT_WIFI_ENH(apple80211_mws_accessory_power_limit*) { return kIOReturnUnsupported; }
@@ -218,7 +231,7 @@ virtual IOReturn setWCL_BCN_MUTE_CONFIG(apple80211_bcn_mute_config*) { return kI
 virtual IOReturn setEAP_FILTER_CONFIG(apple80211_eap_filter_config*) { return kIOReturnUnsupported; }
 virtual IOReturn setWOW_LOW_POWER_MODE(apple80211_wow_low_power_mode*) { return kIOReturnUnsupported; }
 virtual IOReturn setDUAL_POWER_MODE(apple80211_dual_power_mode_params*) { return kIOReturnUnsupported; }
-virtual IOReturn setWCL_UPDATE_FAST_LANE(apple80211_fastlane*) { return kIOReturnUnsupported; }
+virtual IOReturn setWCL_UPDATE_FAST_LANE(apple80211_fastlane *d);
 virtual IOReturn setWCL_ASSOCIATED_SLEEP(apple80211_associated_sleep_config*) { return kIOReturnUnsupported; }
 virtual IOReturn setCONGESTION_CTRL_IND(apple80211_congestion_control_indication*) { return kIOReturnUnsupported; }
 virtual IOReturn setSTAND_ALONE_MODE_STATE(apple80211_standalone_state*) { return kIOReturnUnsupported; }

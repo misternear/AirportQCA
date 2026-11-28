@@ -10,6 +10,7 @@
 #include "QCAWMI.hpp"
 #include "QCAHTT.hpp"
 #include "../AirportQCA.hpp"
+#include <IOKit/network/IOOutputQueue.h>
 
 extern "C" unsigned char qca9377_firmware_6_bin[];
 extern "C" unsigned int qca9377_firmware_6_bin_len;
@@ -136,17 +137,20 @@ static const u32 kCeErrorRegisters[] = {
 #define FW_IND_CRASH_GRACE_MS              200
 
 static bool findFirmwareImages(const u8 *blob, u32 size, const u8 **otp, u32 *otpLen,
-                               const u8 **image, u32 *imageLen)
+                               const u8 **image, u32 *imageLen, bool *ignoreOtpResult)
 {
     static const u8 magic[] = "QCA-ATH10K";
     if (!blob || size < sizeof(magic) || memcmp(blob, magic, sizeof(magic)) != 0) return false;
+    if (ignoreOtpResult) *ignoreOtpResult = false;
     u32 offset = (sizeof(magic) + 3U) & ~3U;
     while (offset <= size && size - offset >= 8) {
         u32 id = readLE32(blob + offset);
         u32 len = readLE32(blob + offset + 4);
         offset += 8;
         if (len > size - offset) return false;
-        if (id == 3) { *image = blob + offset; *imageLen = len; }
+        if (id == 2 && len >= 1 && ignoreOtpResult) {
+            *ignoreOtpResult = (blob[offset] & 0x80U) != 0;
+        } else if (id == 3) { *image = blob + offset; *imageLen = len; }
         else if (id == 4) { *otp = blob + offset; *otpLen = len; }
         u32 padded = (len + 3U) & ~3U;
         if (padded > size - offset) return false;
@@ -167,16 +171,54 @@ QCAPCIDevice::QCAPCIDevice()
       fHtt(nullptr),
       fFwRunning(false),
       fTargetAwake(false),
+      fVdevCreated(false),
       fPcieCap(0),
-      fL1PMSubstatesCap(0)
+      fL1PMSubstatesCap(0),
+      fConnStage(ConnStage::Idle),
+      fVdevStarted(false),
+      fPeerCreated(false),
+      fPeerMapped(false),
+      fSecure(false),
+      fPortAuthorized(false),
+      fFirstBeaconSent(false),
+      fScanActive(false),
+      fUseHt(false),
+      fUseVht(false),
+      fSsidLen(0),
+      fRsnLen(0),
+      fWmmPresent(false),
+      fGroupCipher(0),
+      fWidthMhz(20),
+      fAssocChannel(0),
+      fCenterChannel(0),
+      fAid(0),
+      fMappedPeerId(0xffff),
+      fMgmtSeq(1),
+      fLocalHtCaps(0),
+      fPeerHtCaps(0),
+      fLocalVhtCaps(0),
+      fPeerVhtCaps(0),
+      fVhtRxMap(0xffff),
+      fVhtTxMap(0xffff),
+      fCurrentRssi(-55),
+      fRetries(0),
+      fStageStartMs(0),
+      fLastRetryMs(0),
+      fSupplicant(nullptr)
 {
     memset(fMacAddr, 0, sizeof(fMacAddr));
+    memset(fBssid, 0, sizeof(fBssid));
+    memset(fSsid, 0, sizeof(fSsid));
+    memset(fPmk, 0, sizeof(fPmk));
+    memset(fRsn, 0, sizeof(fRsn));
+    memset(fWmm, 0, sizeof(fWmm));
     fDiagTag[0] = '\0';
 }
 
 QCAPCIDevice::~QCAPCIDevice()
 {
     stop();
+    if (fSupplicant) { delete fSupplicant; fSupplicant = nullptr; }
     if (fHtt) { delete fHtt; fHtt = nullptr; }
     if (fWmi) { delete fWmi; fWmi = nullptr; }
     if (fHtc) { delete fHtc; fHtc = nullptr; }
@@ -279,11 +321,31 @@ bool QCAPCIDevice::init(IOPCIDevice *pciNub, AirportQCA *driver)
    target reset to ensure the SoC is fully powered. */
 bool QCAPCIDevice::forceWake()
 {
+    if (!fMmioBase) return false;
+    u32 curRtc = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+    u32 curWake = read32Raw(PCIE_LOCAL_BASE_ADDRESS + PCIE_SOC_WAKE_ADDRESS);
+    if (curRtc != 0xFFFFFFFF && (curRtc & RTC_STATE_V_MASK) == RTC_STATE_V_ON &&
+        (curWake & PCIE_SOC_WAKE_V_MASK)) {
+        fTargetAwake = true;
+        return true;
+    }
+    if (curRtc == 0xFFFFFFFF) {
+        write32Raw(PCIE_LOCAL_BASE_ADDRESS + PCIE_SOC_WAKE_ADDRESS, PCIE_SOC_WAKE_V_MASK);
+        qca_mdelay(1);
+        if (read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS) == 0xFFFFFFFF) {
+            return false;
+        }
+    }
     qca_info("Force-waking target SoC");
     write32Raw(PCIE_LOCAL_BASE_ADDRESS + PCIE_SOC_WAKE_ADDRESS, PCIE_SOC_WAKE_V_MASK);
     for (int i = 0; i < 100; i++) {
         u32 state = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+        if (state == 0xFFFFFFFF) {
+            qca_err("Target SoC MMIO unreachable while waking");
+            return false;
+        }
         if ((state & RTC_STATE_V_MASK) == RTC_STATE_V_ON) {
+            fTargetAwake = true;
             setDiagProp("QCAWakeState", state);
             return true;
         }
@@ -609,6 +671,75 @@ void QCAPCIDevice::setDiagStr(const char *key, const char *value)
     char tagged[64];
     qcaTaggedKey(tagged, sizeof(tagged), key, fDiagTag);
     fPciNub->setProperty(tagged, value);
+}
+
+bool QCAPCIDevice::mapDmaBuffer(IOBufferMemoryDescriptor *mem, IODMACommand **outCmd, u64 *outDmaAddr)
+{
+    if (!mem || !outCmd || !outDmaAddr) return false;
+    *outCmd = nullptr;
+    *outDmaAddr = 0;
+
+    IOMapper *mapper = fPciNub ? IOMapper::copyMapperForDevice(fPciNub) : nullptr;
+    IODMACommand *cmd = IODMACommand::withSpecification(
+        kIODMACommandOutputHost64,
+        32,
+        0,
+        IODMACommand::kMapped,
+        0,
+        4,
+        mapper,
+        nullptr
+    );
+    bool hasMapper = (mapper != nullptr);
+    OSSafeReleaseNULL(mapper);
+    if (!cmd) {
+        if (!hasMapper) {
+            u64 paddr = mem->getPhysicalAddress();
+            if (paddr + mem->getLength() > 0x100000000ULL) return false;
+            *outDmaAddr = paddr;
+            return true;
+        }
+        return false;
+    }
+
+    if (cmd->setMemoryDescriptor(mem, true) != kIOReturnSuccess) {
+        cmd->release();
+        return false;
+    }
+
+    IODMACommand::Segment64 seg = {};
+    UInt64 offset = 0;
+    UInt32 numSegs = 1;
+    if (cmd->gen64IOVMSegments(&offset, &seg, &numSegs) != kIOReturnSuccess ||
+        numSegs != 1 || seg.fIOVMAddr + mem->getLength() > 0x100000000ULL) {
+        cmd->clearMemoryDescriptor(true);
+        cmd->release();
+        return false;
+    }
+
+    *outCmd = cmd;
+    *outDmaAddr = seg.fIOVMAddr;
+    return true;
+}
+
+void QCAPCIDevice::unmapDmaBuffer(IODMACommand **cmd)
+{
+    if (cmd && *cmd) {
+        (*cmd)->clearMemoryDescriptor(true);
+        (*cmd)->release();
+        *cmd = nullptr;
+    }
+}
+
+bool QCAPCIDevice::syncDmaBuffer(IODMACommand *cmd, u64 offset, u64 length, bool toDevice)
+{
+    (void)offset;
+    (void)length;
+    if (!cmd) {
+        OSSynchronizeIO();
+        return true;
+    }
+    return cmd->synchronize(toDevice ? kIODirectionOut : kIODirectionIn) == kIOReturnSuccess;
 }
 
 void QCAPCIDevice::setDiagTag(const char *tag)
@@ -1202,6 +1333,8 @@ int QCAPCIDevice::configureTarget()
     memVal = 0;
     if (fBmi->writeMem(QCA_HOST_INTEREST + HI_BE_OFFSET, &memVal, sizeof(memVal)) != 0) return -1;
     if (fBmi->writeMem(QCA_HOST_INTEREST + HI_FW_SWAP_OFFSET, &memVal, sizeof(memVal)) != 0) return -1;
+    memVal = QCA9377_1_0_DEVICE_ID;
+    if (fBmi->writeMem(QCA_HOST_INTEREST + 0x000000bc, &memVal, sizeof(memVal)) != 0) return -1;
 
     return 0;
 }
@@ -1230,6 +1363,10 @@ bool QCAPCIDevice::bootFirmware()
     setDiagStr("QCAStartStage", "fw-settle");
     IOSleep(200);  // 200 ms for ROM to init CE hardware
 
+    /* Program host Copy Engine rings (including CE7 diagnostic window)
+       before initConfig() accesses CE7. */
+    fCopyEngine->startPipes();
+
     /* 5. Download the target-side Copy Engine configuration and the
        service-to-CE map, then release the target from its early
        configuration wait (ath10k_pci_init_config). This step uses the
@@ -1242,20 +1379,19 @@ bool QCAPCIDevice::bootFirmware()
         setDiagStr("QCAInitConfig", "ok");
     }
 
-    /* 6. Now wait for the ROM to signal INITIALIZED. The target should
-       advance to INITIALIZED after the host sets EARLY_CFG_DONE. */
-    setDiagStr("QCAStartStage", "fw-wait-init");
-    if (waitForTargetInit(3000) != 0) {
-        qca_err("Target did not reach INITIALIZED after initConfig");
-        return false;
-    }
-    setDiagStr("QCAIndAfterConfig", "yes");
-
-    /* 7. Enable PCIe interrupts on the SoC core and assert CPU_INTR_MASK
-       (ath10k_pci_wake_target_cpu). Now that the target is initialized,
-       it can handle interrupts. */
+    /* 6. Enable PCIe interrupts on the SoC core and assert CPU_INTR_MASK
+       (ath10k_pci_wake_target_cpu) right after initConfig(), matching
+       Linux ath10k_pci_hif_power_up(). */
     enablePcieInterrupts();
     setCoreCtrlIntr(true);
+
+    /* 7. Sample target indicator (non-fatal; BMI is the authoritative probe). */
+    setDiagStr("QCAStartStage", "fw-wait-init");
+    if (waitForTargetInit(500) == 0) {
+        setDiagStr("QCAIndAfterConfig", "yes");
+    } else {
+        setDiagStr("QCAIndAfterConfig", "no");
+    }
 
     /* 8. Query ROM target info — authoritative liveness probe. */
     setDiagStr("QCAStartStage", "fw-bmi-send");
@@ -1300,18 +1436,38 @@ bool QCAPCIDevice::bootFirmware()
     /* Parse the ath10k firmware container and upload OTP then operational image. */
     const u8 *otp = nullptr, *image = nullptr;
     u32 otpLen = 0, imageLen = 0;
+    bool ignoreOtpResult = false;
     if (!findFirmwareImages(qca9377_firmware_6_bin, qca9377_firmware_6_bin_len,
-                            &otp, &otpLen, &image, &imageLen)) {
+                            &otp, &otpLen, &image, &imageLen, &ignoreOtpResult)) {
         qca_err("Malformed QCA9377 firmware-6 container");
         return false;
     }
     u32 otpResult = 0;
-    if (fBmi->fastDownload(QCA9377_HW_1_0_PATCH_LOAD_ADDR, otp, otpLen) != 0 ||
-        fBmi->execute(QCA9377_HW_1_0_PATCH_LOAD_ADDR, 0, &otpResult) != 0 || otpResult != 0 ||
-        fBmi->fastDownload(QCA9377_HW_1_0_PATCH_LOAD_ADDR, image, imageLen) != 0) {
-        qca_err("QCA9377 OTP or firmware download failed");
+    setDiagStr("QCAOtpStage", "otp-dl");
+    if (fBmi->fastDownload(QCA9377_HW_1_0_PATCH_LOAD_ADDR, otp, otpLen) != 0) {
+        qca_err("QCA9377 OTP download failed");
         return false;
     }
+    setDiagStr("QCAOtpStage", "otp-exec");
+    if (fBmi->execute(QCA9377_HW_1_0_PATCH_LOAD_ADDR, 0, &otpResult) != 0) {
+        qca_err("QCA9377 OTP execute failed");
+        return false;
+    }
+    setDiagProp("QCAOtpResult", otpResult);
+    if (!ignoreOtpResult && otpResult != 0) {
+        qca_err("QCA9377 OTP returned error 0x%08x", otpResult);
+        return false;
+    }
+    setDiagStr("QCAOtpStage", "fw-dl");
+    if (fBmi->fastDownload(QCA9377_HW_1_0_PATCH_LOAD_ADDR, image, imageLen) != 0) {
+        qca_err("QCA9377 firmware download failed");
+        return false;
+    }
+    setDiagStr("QCAOtpStage", "done");
+
+    /* Disable target serial UART output before BMI_DONE (ath10k_init_uart). */
+    u32 uartDisable = 0;
+    fBmi->writeMem(QCA_HOST_INTEREST + 0x00000014, &uartDisable, sizeof(uartDisable));
 
     /* Complete BMI Phase */
     setDiagStr("QCAStartStage", "fw-bmi-done");
@@ -1336,107 +1492,681 @@ bool QCAPCIDevice::bootFirmware()
 
     /* 8. WMI-TLV firmware announces its memory requirements before INIT. */
     setDiagStr("QCAStartStage", "fw-wmi");
-    if (!fWmi->init() || fWmi->waitServiceReady() != 0 || fWmi->sendInitCmd() != 0 ||
-        fWmi->waitReady(fMacAddr) != 0) {
-        qca_err("WMI-TLV service-ready/init/ready handshake failed");
+    setDiagStr("QCAWmiStage", "init");
+    if (!fWmi->init()) {
+        setDiagStr("QCAWmiStage", "init-fail");
         return false;
     }
+    setDiagStr("QCAWmiStage", "wait-svc");
+    if (fWmi->waitServiceReady() != 0) {
+        setDiagStr("QCAWmiStage", "wait-svc-fail");
+        return false;
+    }
+    setDiagStr("QCAWmiStage", "send-init");
+    if (fWmi->sendInitCmd() != 0) {
+        setDiagStr("QCAWmiStage", "send-init-fail");
+        return false;
+    }
+    setDiagStr("QCAWmiStage", "wait-ready");
+    if (fWmi->waitReady(fMacAddr) != 0) {
+        setDiagStr("QCAWmiStage", "wait-ready-fail");
+        return false;
+    }
+    setDiagStr("QCAWmiStage", "ok");
+    /* Assert PCIE_REG31 bit in CORE_CTRL for runtime CE/PCIe operation. */
+    write32(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS,
+            read32(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS) | 0x00000800);
+
     setDiagStr("QCAStartStage", "fw-htt");
     if (!fHtt->init()) {
         qca_err("HTT version negotiation/RX ring setup failed");
         return false;
     }
 
+    setDiagStr("QCAStartStage", "fw-ok");
     fFwRunning = true;
     qca_info("QCA9377 firmware boot completed successfully");
     return true;
 }
 
+bool QCAPCIDevice::restorePciAndLink()
+{
+    if (!fPciNub) return false;
+    fPciNub->setBusMasterEnable(true);
+    fPciNub->setMemoryEnable(true);
+    fPciNub->setIOEnable(true);
+    fPciNub->configWrite8(0x41, 0);
+
+    UInt16 cmd = fPciNub->configRead16(kIOPCIConfigCommand);
+    cmd |= (kIOPCICommandBusMaster |
+            kIOPCICommandMemorySpace |
+            kIOPCICommandMemWrInvalidate);
+    cmd &= ~kIOPCICommandIOSpace;
+    fPciNub->configWrite16(kIOPCIConfigCommand, cmd);
+
+    UInt8 pmCap = 0;
+    fPciNub->findPCICapability(kIOPCIPowerManagementCapability, &pmCap);
+    if (pmCap) {
+        fPciNub->configWrite16(pmCap + 4, 0x8000);
+        IOSleep(10);
+    }
+
+    clearDisableIntx();
+    applyLinkPowerPolicy();
+    return true;
+}
+
+bool QCAPCIDevice::bringUp()
+{
+    if (fFwRunning) return true;
+    if (!fMmioBase || !fCopyEngine || !fBmi || !fHtc || !fWmi || !fHtt) return false;
+    uint8_t savedMac[6] = {};
+    memcpy(savedMac, fMacAddr, sizeof(savedMac));
+    uint8_t macBits = 0;
+    for (unsigned i = 0; i < sizeof(savedMac); ++i) macBits |= savedMac[i];
+    const bool haveSavedMac = (macBits != 0 && (savedMac[0] & 1) == 0);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            qca_warn("Retrying QCA9377 firmware boot after wake...");
+            IOSleep(50);
+        }
+        restorePciAndLink();
+        fBmi->reset();
+        fHtc->reset();
+        fWmi->reset();
+        fHtt->resetForReboot();
+        if (!fCopyEngine->initPipes()) {
+            qca_err("Failed to re-initialize Copy Engine pipes");
+            return false;
+        }
+        if (bootFirmware()) {
+            if (haveSavedMac) memcpy(fMacAddr, savedMac, sizeof(fMacAddr));
+            return true;
+        }
+        qca_err("Firmware boot failed during bringUp (attempt %d)", attempt + 1);
+        fHtt->resetForReboot();
+        fWmi->reset();
+        fHtc->reset();
+        fBmi->reset();
+        fCopyEngine->quiescePipes();
+        fFwRunning = false;
+    }
+    return false;
+}
+
 void QCAPCIDevice::start()
 {
-    if (fFwRunning && fWmi) {
-        fWmi->createVdev(0, fMacAddr);
+    if (!fFwRunning && !bringUp()) {
+        return;
     }
+    if (fFwRunning && fWmi && !fVdevCreated) {
+        fWmi->setPdevParam(1 /* WMI_TLV_PDEV_PARAM_TX_CHAIN_MASK */, 1);
+        fWmi->setPdevParam(2 /* WMI_TLV_PDEV_PARAM_RX_CHAIN_MASK */, 1);
+        fWmi->setScanChannelList();
+        if (fWmi->createVdev(0, fMacAddr) == 0) {
+            fVdevCreated = true;
+        }
+    }
+}
+
+void QCAPCIDevice::cleanupConnection()
+{
+    if (fWmi && fFwRunning) {
+        if (fConnStage != ConnStage::Idle) {
+            fWmi->downVdev(0);
+        }
+        if (fPeerCreated) {
+            fWmi->deletePeer(0, fBssid);
+            fPeerCreated = false;
+        }
+        if (fVdevStarted) {
+            fWmi->stopVdev(0);
+            fVdevStarted = false;
+        }
+    } else {
+        fPeerCreated = false;
+        fVdevStarted = false;
+    }
+    fConnStage = ConnStage::Idle;
+    fPeerMapped = false;
+    fPortAuthorized = false;
+    fFirstBeaconSent = false;
+    fMappedPeerId = 0xffff;
+    fAid = 0;
+    if (fHtt) fHtt->clearPendingState();
+    if (fSupplicant) fSupplicant->reset();
+}
+
+void QCAPCIDevice::stopInterface()
+{
+    if (fScanActive) {
+        if (fFwRunning && fWmi) {
+            fWmi->stopScan();
+        }
+        fScanActive = false;
+    }
+    cleanupConnection();
+    if (fFwRunning && fWmi && fVdevCreated) {
+        fWmi->deleteVdev(0);
+        fVdevCreated = false;
+    }
+}
+
+void QCAPCIDevice::suspend()
+{
+    stopInterface();
+    if (fMmioBase && fFwRunning) {
+        u32 rtc = read32Raw(PCIE_LOCAL_BASE_ADDRESS + RTC_STATE_ADDRESS);
+        if (rtc != 0xFFFFFFFF && (rtc & RTC_STATE_V_MASK) == RTC_STATE_V_ON) {
+            write32Raw(SOC_CORE_BASE_ADDRESS + PCIE_INTR_ENABLE_ADDRESS, 0);
+            u32 ctrl = read32Raw(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS);
+            write32Raw(SOC_CORE_BASE_ADDRESS + CORE_CTRL_ADDRESS, ctrl & ~CORE_CTRL_CPU_INTR_MASK);
+        }
+        write32Raw(PCIE_LOCAL_BASE_ADDRESS + PCIE_SOC_WAKE_ADDRESS, 0);
+    }
+    fFwRunning = false;
+    fVdevCreated = false;
+    markTargetAsleep();
+    if (fHtt) fHtt->resetForReboot();
+    if (fWmi) fWmi->reset();
+    if (fHtc) fHtc->reset();
+    if (fBmi) fBmi->reset();
+    if (fCopyEngine) fCopyEngine->quiescePipes();
+}
+
+bool QCAPCIDevice::resume(bool bringVdevUp)
+{
+    if (!restorePciAndLink()) return false;
+    if (!bringVdevUp) {
+        fFwRunning = false;
+        fVdevCreated = false;
+        return true;
+    }
+    start();
+    return fFwRunning && fVdevCreated;
 }
 
 void QCAPCIDevice::stop()
 {
-    if (fFwRunning && fWmi) {
-        fWmi->stopVdev(0);
-    }
-    if (fCopyEngine) {
-        fCopyEngine->stopPipes();
-    }
+    suspend();
+    if (fHtt) fHtt->teardown();
+    if (fCopyEngine) fCopyEngine->stopPipes();
 }
 
 void QCAPCIDevice::getMacAddress(uint8_t *mac)
 {
-    if (mac) {
-        memcpy(mac, fMacAddr, 6);
+    if (mac) memcpy(mac, fMacAddr, 6);
+}
+
+void QCAPCIDevice::updateMacAddress(const uint8_t *mac)
+{
+    if (!mac || memcmp(fMacAddr, mac, 6) == 0) return;
+    if (fConnStage != ConnStage::Idle) cleanupConnection();
+    memcpy(fMacAddr, mac, 6);
+    if (fFwRunning && fWmi) {
+        if (fVdevCreated) {
+            fWmi->deleteVdev(0);
+            fVdevCreated = false;
+        }
+        if (fWmi->createVdev(0, fMacAddr) == 0) fVdevCreated = true;
     }
+}
+
+static inline u64 qcaNowMs()
+{
+    uint64_t ticks = 0, ns = 0;
+    clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks, &ns);
+    return ns / 1000000ULL;
 }
 
 void QCAPCIDevice::setChannel(uint32_t channel)
 {
-    /* The channel ioctl records the selected channel in AirportQCA. Start the
-     * station VDEV only when association supplies its SSID and BSSID; starting
-     * it here leaves firmware in a started state before a real join request. */
-    qca_info("Selected channel %u; firmware VDEV will start during association", channel);
+    qca_info("Selected channel %u", channel);
 }
 
 int QCAPCIDevice::startScan()
 {
-    return fWmi ? fWmi->startScan(0) : kIOReturnNotReady;
+    if (!fWmi || !fFwRunning) return kIOReturnNotReady;
+    start();
+    if (fWmi->startScan(0) != 0) return kIOReturnIOError;
+    fScanActive = true;
+    return kIOReturnSuccess;
+}
+
+int QCAPCIDevice::stopScan()
+{
+    fScanActive = false;
+    if (fWmi && fFwRunning) fWmi->stopScan();
+    return kIOReturnSuccess;
 }
 
 int QCAPCIDevice::associate(apple80211_assoc_data *assoc, u32 channel)
 {
-    if (!fWmi || !assoc || !channel) return kIOReturnBadArgument;
-    const u32 width = channel > 14 ? 80 : 20;
-    int result = fWmi->startVdev(0, channel, width, assoc->ad_ssid, assoc->ad_ssid_len);
-    if (result != 0) return result;
-    result = fWmi->createPeer(0, assoc->ad_bssid.octet);
-    if (result != 0) return result;
-    return fWmi->associatePeer(0, assoc->ad_bssid.octet, assoc);
+    if (!fWmi || !assoc || !fFwRunning) return kIOReturnBadArgument;
+    start();
+    cleanupConnection();
+
+    fScanActive = false;
+    memcpy(fBssid, assoc->ad_bssid.octet, 6);
+    fSsidLen = (u8)(assoc->ad_ssid_len > 32 ? 32 : assoc->ad_ssid_len);
+    if (fSsidLen) memcpy(fSsid, assoc->ad_ssid, fSsidLen);
+
+    const QCABss::Entry *bss = fWmi->findBss(fBssid);
+    u32 targetChan = channel;
+    if (!targetChan && bss) targetChan = bss->advertisedChannel ? bss->advertisedChannel : bss->rxChannel;
+    if (!targetChan || targetChan > 196) return kIOReturnBadArgument;
+    fAssocChannel = targetChan;
+    const bool fiveGhz = targetChan > 14;
+
+    fWmmPresent = bss ? bss->wmmPresent : true;
+    if (bss && bss->wmmPresent) memcpy(fWmm, bss->wmm, 16);
+    else {
+        static const u8 defWmm[16] = {
+            0x03, 0xa4, 0x00, 0x00, 0x27, 0xa4, 0x00, 0x00,
+            0x42, 0x43, 0x5e, 0x00, 0x62, 0x32, 0x2f, 0x00
+        };
+        memcpy(fWmm, defWmm, 16);
+    }
+
+    const u8 *rsnPtr = nullptr;
+    u16 rsnLen = 0;
+    if (bss && bss->rsnPresent && QCAWPA2::supportsWPA2(bss->rsn, bss->rsnLength)) {
+        rsnPtr = bss->rsn;
+        rsnLen = bss->rsnLength;
+    } else if (assoc->ad_rsn_ie_len >= 20 && assoc->ad_rsn_ie_len <= sizeof(assoc->ad_rsn_ie) &&
+               QCAWPA2::supportsWPA2(assoc->ad_rsn_ie, assoc->ad_rsn_ie_len)) {
+        rsnPtr = assoc->ad_rsn_ie;
+        rsnLen = (u16)assoc->ad_rsn_ie_len;
+    }
+
+    fSecure = (assoc->ad_auth_upper != 0 && assoc->ad_key.key_len == 32);
+    fRsnLen = 0;
+    fGroupCipher = 0;
+    if (fSecure) {
+        if (!rsnPtr) {
+            qca_err("WPA2 requested but no supported WPA2 RSN IE present");
+            return kIOReturnUnsupported;
+        }
+        memcpy(fPmk, assoc->ad_key.key, 32);
+        memcpy(fRsn, rsnPtr, rsnLen);
+        fRsnLen = rsnLen;
+        fGroupCipher = QCAWPA2::wpa2GroupCipher(fRsn, fRsnLen);
+        if (!fSupplicant) fSupplicant = new QCAWPA2::Supplicant();
+        if (!fSupplicant || !fSupplicant->begin(fPmk, fMacAddr, fBssid, fRsn, fRsnLen)) {
+            qca_err("Supplicant begin failed");
+            return kIOReturnError;
+        }
+    }
+
+    /* Negotiate QCA9377 1SS HT/VHT capabilities with AP beacon */
+    fUseHt = !bss || (bss->htPresent && bss->htOperation && fWmmPresent);
+    fUseVht = false;
+    fWidthMhz = 20;
+    fCenterChannel = fAssocChannel;
+    fLocalHtCaps = 0x002c; /* static SMPS disabled (bits 2:3=3 -> 0x0c) + short GI 20M (0x20) */
+    fPeerHtCaps = fLocalHtCaps;
+    fLocalVhtCaps = 0;
+    fPeerVhtCaps = 0;
+    fVhtRxMap = 0xffff;
+    fVhtTxMap = 0xffff;
+
+    if (fUseHt && bss && bss->htPresent && bss->htOperation) {
+        const u16 apHt = QCABss::le16(bss->ht);
+        const u8 secOffset = bss->htOp[1] & 3;
+        if ((apHt & 2) && (bss->htOp[1] & 4) && (secOffset == 1 || secOffset == 3)) {
+            int secChan = (int)fAssocChannel + (secOffset == 1 ? 4 : -4);
+            if (secChan > 0) {
+                fWidthMhz = 40;
+                fCenterChannel = (u32)(((int)fAssocChannel + secChan) / 2);
+                fLocalHtCaps |= 0x0042; /* 40MHz + SGI40 */
+            }
+        }
+        fPeerHtCaps = (u16)(apHt & ~(0x0300u | 1u));
+        if (fiveGhz && bss->vhtPresent && bss->vhtOperation) {
+            fUseVht = true;
+            if ((apHt & 2) && bss->vhtOp[0] >= 1 && bss->vhtOp[0] <= 3 && bss->vhtOp[1] >= 36) {
+                fWidthMhz = 80;
+                fCenterChannel = bss->vhtOp[1];
+            }
+            const u16 mcs = fWidthMhz == 20 ? 1 : 2; /* VHT20 MCS0..8, VHT40/80 MCS0..9 (1SS) */
+            fVhtRxMap = (u16)((0xffffu & ~3u) | mcs);
+            fVhtTxMap = fVhtRxMap;
+            fLocalVhtCaps = (3u << 23) | (1u << 5); /* SGI80 + max A-MPDU 64K */
+            fPeerVhtCaps = QCABss::le32(bss->vht) & ~((1u << 4) | (1u << 7) | (7u << 8) | (0xfffu << 11));
+        }
+    }
+
+    const u16 beaconInt = bss && bss->beaconInterval ? bss->beaconInterval : 100;
+    const u8 dtim = bss && bss->dtimPeriod ? bss->dtimPeriod : 1;
+    fCurrentRssi = bss ? bss->rssi : -55;
+    fRetries = 0;
+    fStageStartMs = fLastRetryMs = qcaNowMs();
+    fConnStage = ConnStage::WaitVdevStart;
+    fVdevStarted = true;
+
+    if (fWmi->startVdevAsync(0, fAssocChannel, fCenterChannel, fWidthMhz,
+                             fUseHt, fUseVht, beaconInt, dtim, fSsid, fSsidLen) != 0) {
+        cleanupConnection();
+        return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
 }
 
 void QCAPCIDevice::disassociate()
 {
-    if (fWmi) {
-        fWmi->stopVdev(0);
-    }
+    cleanupConnection();
 }
 
 void QCAPCIDevice::installKey(apple80211_key *key)
 {
-    if (fWmi && key) {
-        fWmi->installKey(0, key);
+    if (!fWmi || !key || !key->key_len || key->key_len > 32) return;
+    u32 cipher = 0;
+    if (key->key_cipher_type == APPLE80211_CIPHER_AES_CCM ||
+        key->key_cipher_type == APPLE80211_CIPHER_AES_OCB) {
+        cipher = 4;
+    } else if (key->key_cipher_type == APPLE80211_CIPHER_TKIP) {
+        cipher = 2;
+    } else if (key->key_cipher_type == APPLE80211_CIPHER_WEP_40 ||
+               key->key_cipher_type == APPLE80211_CIPHER_WEP_104) {
+        cipher = 1;
+    } else {
+        return;
     }
+    const bool pairwise = (key->key_ea.octet[0] & 1) == 0;
+    fWmi->installKey(0, key->key_ea.octet, key->key_index, pairwise, cipher,
+                     key->key, key->key_len, key->key_rsc_len >= 6 ? key->key_rsc : nullptr);
+}
+
+const QCABss::Entry *QCAPCIDevice::getCurrentBssEntry() const
+{
+    return fWmi ? fWmi->findBss(fBssid) : nullptr;
+}
+
+void QCAPCIDevice::failJoin(u16 reason, IOReturn status)
+{
+    u8 bssidCopy[6];
+    memcpy(bssidCopy, fBssid, 6);
+    cleanupConnection();
+    if (fDriver) fDriver->notifyConnectComplete(1, reason, status, bssidCopy);
+}
+
+void QCAPCIDevice::sendAuthFrame()
+{
+    if (!fHtt) return;
+    u8 frame[64];
+    u32 len = QCABss::buildAuthFrame(frame, sizeof(frame), fMacAddr, fBssid, fMgmtSeq++);
+    if (len) fHtt->transmitRaw80211Bytes(frame, len);
+}
+
+void QCAPCIDevice::sendAssocReqFrame()
+{
+    if (!fHtt) return;
+    u8 frame[320];
+    const QCABss::Entry *bss = fWmi ? fWmi->findBss(fBssid) : nullptr;
+    u32 len = QCABss::buildAssocReqFrame(
+        frame, sizeof(frame), fMacAddr, fBssid, fMgmtSeq++,
+        fSsid, fSsidLen, bss, fSecure, fGroupCipher,
+        fUseHt, fUseVht, fLocalHtCaps, fLocalVhtCaps,
+        fVhtRxMap, fVhtTxMap, fWidthMhz, fAssocChannel > 14);
+    if (len) fHtt->transmitRaw80211Bytes(frame, len);
+}
+
+void QCAPCIDevice::handleVdevStartResponse(u32 vdevId, u32 status)
+{
+    if (vdevId != 0 || fConnStage != ConnStage::WaitVdevStart) return;
+    if (status != 0) {
+        qca_err("VDEV 0 start rejected status=%u", status);
+        failJoin(1, kIOReturnIOError);
+        return;
+    }
+    if (!fWmi || fWmi->createPeer(0, fBssid) != 0) {
+        failJoin(1, kIOReturnIOError);
+        return;
+    }
+    fPeerCreated = true;
+    fConnStage = ConnStage::WaitPeerMap;
+    fStageStartMs = fLastRetryMs = qcaNowMs();
+}
+
+void QCAPCIDevice::handlePeerMap(u16 peerId, u8 vdevId, const u8 *mac, bool mapped)
+{
+    (void)vdevId;
+    if (mapped) {
+        if (mac && memcmp(mac, fBssid, 6) == 0) {
+            fMappedPeerId = peerId;
+            fPeerMapped = true;
+            if (fConnStage == ConnStage::WaitPeerMap) {
+                fConnStage = ConnStage::AuthSent;
+                fRetries = 0;
+                fStageStartMs = fLastRetryMs = qcaNowMs();
+                sendAuthFrame();
+            }
+        }
+    } else if (peerId == fMappedPeerId) {
+        fPeerMapped = false;
+    }
+}
+
+void QCAPCIDevice::handleSecInd(u16 peerId, u8 secType)
+{
+    qca_info("HTT SEC_IND peer=%u secType=%u", peerId, secType);
+}
+
+void QCAPCIDevice::handleMgmtRx(const u8 *frame, u32 frameLength, u32 channel, u32 snr)
+{
+    (void)channel;
+    if (!frame || frameLength < 24 || fConnStage == ConnStage::Idle) return;
+    const u16 fc = QCABss::le16(frame);
+    const u16 subtype = fc & 0x00fc;
+    if (memcmp(frame + 16, fBssid, 6) != 0) return;
+
+    const bool forUs = (memcmp(frame + 4, fMacAddr, 6) == 0);
+    const bool bcast = (frame[4] & 1) != 0;
+    if (!forUs && !bcast) return;
+
+    if (snr > 0) {
+        int32_t r = (int32_t)(snr > 255 ? 255 : snr) - 95;
+        fCurrentRssi = r > 0 ? 0 : r;
+    }
+
+    if ((subtype == 0x00c0 || subtype == 0x00a0) && frameLength >= 26) {
+        const u16 reason = QCABss::le16(frame + 24);
+        qca_warn("Received Deauth/Disassoc subtype=0x%x reason=%u", subtype, reason);
+        u8 bssidCopy[6];
+        memcpy(bssidCopy, fBssid, 6);
+        cleanupConnection();
+        if (fDriver) fDriver->notifyDeauth(reason ? reason : 1, bssidCopy);
+        return;
+    }
+
+    if (!forUs) return;
+
+    if (subtype == 0x00b0 && fConnStage == ConnStage::AuthSent && frameLength >= 30) {
+        if (QCABss::le16(frame + 24) != 0 || QCABss::le16(frame + 26) != 2) return;
+        const u16 status = QCABss::le16(frame + 28);
+        if (status != 0) {
+            qca_err("AP rejected Auth status=%u", status);
+            failJoin(status, kIOReturnError);
+            return;
+        }
+        fConnStage = ConnStage::AssocSent;
+        fRetries = 0;
+        fStageStartMs = fLastRetryMs = qcaNowMs();
+        sendAssocReqFrame();
+        return;
+    }
+
+    if (subtype == 0x0010 && fConnStage == ConnStage::AssocSent && frameLength >= 30) {
+        const u16 status = QCABss::le16(frame + 26);
+        const u16 aid = QCABss::le16(frame + 28) & 0x3fff;
+        if (status != 0 || aid == 0 || aid > 2007) {
+            qca_err("AP rejected Assoc status=%u aid=%u", status, aid);
+            failJoin(status ? status : 1, kIOReturnError);
+            return;
+        }
+        fAid = aid;
+        const QCABss::Entry *bss = fWmi ? fWmi->findBss(fBssid) : nullptr;
+        if (fWmmPresent && fWmi) fWmi->setWmmParams(fWmm);
+        if (fWmi) {
+            fWmi->associatePeer(0, fBssid, fAid, bss, fSecure,
+                                bss ? bss->wpaPresent : false,
+                                fUseHt, fUseVht, fPeerHtCaps, fPeerVhtCaps,
+                                fVhtRxMap, fVhtTxMap, fWidthMhz, fAssocChannel > 14);
+            fWmi->setPeerParam(0, fBssid, 3 /* WMI_PEER_PARAM_AUTHORIZE */, fSecure ? 0 : 1);
+            fWmi->upVdev(0, fAid, fBssid);
+        }
+
+        if (fDriver) {
+            const u8 *rates = bss ? bss->rates : nullptr;
+            const u8 rateCnt = bss ? bss->rateCount : 0;
+            fDriver->notifyAssocComplete(0, fBssid, fAssocChannel, fWidthMhz,
+                                         fUseVht, fUseHt, fSecure,
+                                         rates, rateCnt, fRsn, fRsnLen);
+            if (bss && bss->lastBeaconLength >= 36) {
+                fDriver->notifyFirstBeacon(bss->lastBeacon, bss->lastBeaconLength, fBssid, fAssocChannel, (u32)(fCurrentRssi + 95));
+                fFirstBeaconSent = true;
+            }
+        }
+
+        if (!fSecure) {
+            fPortAuthorized = true;
+            fConnStage = ConnStage::Connected;
+            if (fHtt) fHtt->setSecurityState(false, true);
+            if (fDriver) fDriver->notifyConnectComplete(0, 0, kIOReturnSuccess, fBssid);
+        } else {
+            fPortAuthorized = false;
+            fConnStage = ConnStage::Eapol;
+            fStageStartMs = fLastRetryMs = qcaNowMs();
+            if (fHtt) fHtt->setSecurityState(true, false);
+        }
+    }
+}
+
+void QCAPCIDevice::handleEapolRx(const u8 *frame, u32 length)
+{
+    if (!fSecure || !fSupplicant || !fHtt || fConnStage < ConnStage::Eapol) return;
+    if (memcmp(frame + 6, fBssid, 6) != 0) return;
+
+    auto res = fSupplicant->receive(frame, length);
+    if (res == QCAWPA2::Supplicant::Fatal) {
+        qca_err("WPA2 supplicant failed: %s", fSupplicant->error);
+        failJoin(1, kIOReturnError);
+        return;
+    }
+
+    if (res == QCAWPA2::Supplicant::Reply ||
+        res == QCAWPA2::Supplicant::Keys ||
+        res == QCAWPA2::Supplicant::PairKeys ||
+        res == QCAWPA2::Supplicant::GroupKeys) {
+        if (fSupplicant->outputLength > 0) {
+            fHtt->transmitEthernetBytes(fSupplicant->output, (u32)fSupplicant->outputLength, !fPortAuthorized);
+        }
+        if (res == QCAWPA2::Supplicant::Keys || res == QCAWPA2::Supplicant::PairKeys) {
+            if (fWmi) {
+                fWmi->installKey(0, fBssid, 0, true, 4 /* CCMP */, fSupplicant->keys, 16, nullptr);
+                const u8 gCipher = fSupplicant->keys[48];
+                const u8 gIdx = fSupplicant->keys[49];
+                const u32 gLen = gCipher == QCAWPA2::cipherTKIP ? 32 : 16;
+                fWmi->installKey(0, fBssid, gIdx, false, gCipher, fSupplicant->keys + 16, gLen, fSupplicant->keys + 50);
+                fWmi->setPeerParam(0, fBssid, 3 /* WMI_PEER_PARAM_AUTHORIZE */, 1);
+            }
+            const bool firstConnect = !fPortAuthorized;
+            fPortAuthorized = true;
+            fConnStage = ConnStage::Connected;
+            fHtt->setSecurityState(true, true);
+            if (firstConnect && fDriver) {
+                fDriver->notifyConnectComplete(0, 0, kIOReturnSuccess, fBssid);
+            }
+        } else if (res == QCAWPA2::Supplicant::GroupKeys && fWmi) {
+            const u8 gCipher = fSupplicant->keys[48];
+            const u8 gIdx = fSupplicant->keys[49];
+            const u32 gLen = gCipher == QCAWPA2::cipherTKIP ? 32 : 16;
+            fWmi->installKey(0, fBssid, gIdx, false, gCipher, fSupplicant->keys + 16, gLen, fSupplicant->keys + 50);
+        }
+    }
+}
+
+void QCAPCIDevice::deliverEthRx(const u8 *frame, u32 length, bool encrypted, u16 peerId)
+{
+    (void)peerId;
+    if (!frame || length < 14 || !fDriver) return;
+    if (frame[12] == 0x88 && frame[13] == 0x8e) {
+        handleEapolRx(frame, length);
+        return;
+    }
+    if (fConnStage != ConnStage::Connected) return;
+    if (fSecure && (!encrypted || !fPortAuthorized)) return;
+    fDriver->deliverRxPacket(frame, length);
 }
 
 UInt32 QCAPCIDevice::transmitPacket(mbuf_t m)
 {
-    if (fHtt) {
+    if (fHtt && fConnStage == ConnStage::Connected && (!fSecure || fPortAuthorized)) {
         return fHtt->transmitPacket(m);
     }
-    return 0;
+    return kIOReturnOutputDropped;
 }
 
 int QCAPCIDevice::transmitRaw80211(mbuf_t m)
 {
-    if (fHtt) {
-        return fHtt->transmitRaw80211(m);
-    }
+    if (fHtt) return fHtt->transmitRaw80211(m);
     return 0;
+}
+
+bool QCAPCIDevice::isActive() const
+{
+    return fScanActive || fConnStage != ConnStage::Idle;
+}
+
+void QCAPCIDevice::fastTick()
+{
+    if (!fFwRunning) return;
+    if (fWmi) fWmi->pollEvents();
+    if (fHtt) fHtt->receivePackets();
+
+    if (fConnStage == ConnStage::Idle || fConnStage == ConnStage::Connected) return;
+
+    const u64 now = qcaNowMs();
+    if (fConnStage == ConnStage::WaitVdevStart) {
+        if (now - fStageStartMs > 3000) failJoin(1, kIOReturnTimeout);
+    } else if (fConnStage == ConnStage::WaitPeerMap) {
+        /* Proceed even if firmware delayed PEER_MAP beyond 400ms */
+        if (now - fStageStartMs > 400) {
+            fConnStage = ConnStage::AuthSent;
+            fRetries = 0;
+            fStageStartMs = fLastRetryMs = now;
+            sendAuthFrame();
+        }
+    } else if (fConnStage == ConnStage::AuthSent) {
+        if (now - fLastRetryMs >= 300) {
+            if (fRetries >= 3) { failJoin(1, kIOReturnTimeout); return; }
+            ++fRetries;
+            fLastRetryMs = now;
+            sendAuthFrame();
+        }
+    } else if (fConnStage == ConnStage::AssocSent) {
+        if (now - fLastRetryMs >= 300) {
+            if (fRetries >= 3) { failJoin(1, kIOReturnTimeout); return; }
+            ++fRetries;
+            fLastRetryMs = now;
+            sendAssocReqFrame();
+        }
+    } else if (fConnStage == ConnStage::Eapol) {
+        if (now - fStageStartMs > 6000) {
+            qca_err("Timed out waiting for WPA2 4-way handshake");
+            failJoin(15, kIOReturnTimeout);
+        }
+    }
 }
 
 void QCAPCIDevice::watchdogCheck()
 {
-    if (fWmi) fWmi->pollEvents();
-    if (fHtt) fHtt->receivePackets();
-    /* Check firmware alive status */
+    fastTick();
+    if (!fFwRunning) return;
     u32 val = read32(FW_INDICATOR_ADDRESS);
-    if (val & FW_IND_EVENT_PENDING) {
+    if (val != 0xFFFFFFFF && (val & FW_IND_EVENT_PENDING)) {
         qca_err("Watchdog detected target crash (0x%08x); initiating recovery", val);
         warmReset();
     }
@@ -1444,11 +2174,25 @@ void QCAPCIDevice::watchdogCheck()
 
 void QCAPCIDevice::notifyScanComplete()
 {
+    fScanActive = false;
     if (fDriver) fDriver->notifyScanComplete();
 }
 
 void QCAPCIDevice::reportScanBeacon(const u8 *frame, u32 frameLength, u32 channel, u32 snr)
 {
+    if (fConnStage != ConnStage::Idle && frameLength >= 36 && memcmp(frame + 16, fBssid, 6) == 0 &&
+        (frame[0] & 0x00fc) == 0x0080) {
+        if (snr > 0) {
+            int32_t r = (int32_t)(snr > 255 ? 255 : snr) - 95;
+            fCurrentRssi = r > 0 ? 0 : r;
+        }
+        if (!fFirstBeaconSent && fDriver && fConnStage >= ConnStage::Eapol) {
+            fFirstBeaconSent = true;
+            fDriver->notifyFirstBeacon(frame, frameLength, fBssid, channel, snr);
+        } else if (fDriver && fConnStage == ConnStage::Connected) {
+            fDriver->updateAssociatedBeacon(frame, frameLength, channel, snr);
+        }
+    }
     if (fDriver) fDriver->reportScanBeacon(frame, frameLength, channel, snr);
 }
 

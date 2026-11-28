@@ -11,6 +11,11 @@
 #define super IOService
 OSDefineMetaClassAndStructors(QCAPCIProvider, IOService)
 
+static IOPMPowerState kQCAProviderPowerStates[2] = {
+    {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
+};
+
 bool QCAPCIProvider::init(OSDictionary *properties)
 {
     if (!super::init(properties)) {
@@ -74,6 +79,10 @@ bool QCAPCIProvider::start(IOService *provider)
         return false;
     }
 
+    PMinit();
+    registerPowerDriver(this, kQCAProviderPowerStates, 2);
+    provider->joinPMtree(this);
+
     setProperty("QCAStartStage", "provider-started");
     registerService();
     return true;
@@ -81,8 +90,16 @@ bool QCAPCIProvider::start(IOService *provider)
 
 void QCAPCIProvider::stop(IOService *provider)
 {
+    PMstop();
     OSSafeReleaseNULL(workQueue);
     super::stop(provider);
+}
+
+IOReturn QCAPCIProvider::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+    (void)powerStateOrdinal;
+    (void)whatDevice;
+    return IOPMAckImplied;
 }
 
 IOWorkLoop* QCAPCIProvider::getWorkLoop() const
