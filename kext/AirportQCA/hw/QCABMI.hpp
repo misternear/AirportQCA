@@ -27,6 +27,7 @@ public:
     int writeSocRegister(u32 address, u32 value);
     int readSocRegister(u32 address, u32 *value);
     int done();
+    void reset() { fDoneSent = false; }
 
 private:
     int exchangeMessage(const void *req, u32 reqLen, void *resp, u32 *respLen);

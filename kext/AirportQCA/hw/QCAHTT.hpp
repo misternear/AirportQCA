@@ -2,7 +2,7 @@
 //  QCAHTT.hpp
 //  AirportQCA - Qualcomm Atheros QCA9377 Native macOS Driver
 //
-//  Host-Target Transport (HTT) data plane framing for QCA9377.
+//  Host-Target Transport (HTT) data & RX ring plane for QCA9377.
 //
 
 #ifndef _QCA_HTT_HPP_
@@ -38,23 +38,72 @@ public:
     QCAHTT(QCAPCIDevice *pci);
     ~QCAHTT();
 
+    void resetForReboot();
+    void teardown();
     bool init();
     UInt32 transmitPacket(mbuf_t m);
     int transmitRaw80211(mbuf_t m);
+    int transmitRaw80211Bytes(const u8 *frame, u32 len);
+    int transmitEthernetBytes(const u8 *frame, u32 len, bool forcePlaintext = false);
     void receivePackets();
 
+    void setSecurityState(bool secure, bool portAuthorized) {
+        fSecure = secure;
+        fPortAuthorized = portAuthorized;
+    }
+    void clearPendingState();
+
 private:
+    struct RxMetaEntry {
+        u8 status;
+        bool fragment;
+        bool hasPaddrId;
+        u16 peerId;
+        u16 bufId;
+        u16 len;
+    };
+
+    int transmitBytes(const u8 *data, u32 packetLength, bool raw80211, bool forcePlaintext);
     int transmit(mbuf_t m, bool raw80211);
     void completeMsdu(u16 msduId);
+    void handleHttMessage(const u8 *payload, u32 length);
+    void serviceRxRing();
+    void processSingleRxMsdu(const u8 *buf, u32 availLen, u8 mpduStatus, u16 peerId, u16 indicatedLen);
 
     QCAPCIDevice *fPci;
     u16 fNextMsduId;
     IOLock *fLock;
     IOBufferMemoryDescriptor *fPending[256];
+    IODMACommand *fPendingCmds[256];
+
     IOBufferMemoryDescriptor *fRxRingMemory;
     IOBufferMemoryDescriptor *fRxBufferMemory;
     IOBufferMemoryDescriptor *fRxIndexMemory;
+    IODMACommand *fRxRingCmd;
+    IODMACommand *fRxBufferCmd;
+    IODMACommand *fRxIndexCmd;
+
+    u64 fRxRingPaddr;
+    u64 fRxBuffersPaddr;
+    u64 fRxIndexPaddr;
+
+    u32 fRxReadIndex;
     u32 fRxFillIndex;
+    u32 fRxMode; /* 0=unset, 1=RX_IND, 2=IN_ORD_PADDR_IND */
+    u16 *fRxRingIds;
+    u32 *fRxBufPaddrs;
+
+    RxMetaEntry *fMetaQueue;
+    u32 fMetaRead;
+    u32 fMetaWrite;
+    u32 fMetaCount;
+
+    u8 *fRxMsgScratch;
+    u8 *fRxAssembly;
+    u8 *fRxEthOut;
+
+    bool fSecure;
+    bool fPortAuthorized;
 };
 
 #endif /* _QCA_HTT_HPP_ */

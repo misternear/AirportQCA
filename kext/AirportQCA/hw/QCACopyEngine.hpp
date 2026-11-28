@@ -30,10 +30,11 @@ public:
 
     bool initPipes();
     void startPipes();
+    void quiescePipes();
     void stopPipes();
 
     /* Buffer Send / Receive over CE */
-    int send(u32 pipeId, void *buf, u32 len);
+    int send(u32 pipeId, void *buf, u32 len, u16 flags = CE_DESC_META_DATA_BMI);
     int recv(u32 pipeId, void *buf, u32 *len);
 
     /* Diagnostic window (CE7): move data between the host and the
@@ -53,6 +54,9 @@ private:
         IOBufferMemoryDescriptor *srcRingMem;
         IOBufferMemoryDescriptor *dstRingMem;
         IOBufferMemoryDescriptor *dstBufferMem;
+        IODMACommand *srcRingCmd;
+        IODMACommand *dstRingCmd;
+        IODMACommand *dstBufferCmd;
 
         struct ce_desc *srcRing;
         struct ce_desc *dstRing;
@@ -66,6 +70,7 @@ private:
            the request buffer mapped until the BMI response has arrived;
            the buffer is released when the next transfer is posted. */
         IOBufferMemoryDescriptor *pendingDma;
+        IODMACommand *pendingDmaCmd;
 
         u32 srcWrIdx;
         u32 srcRdIdx;

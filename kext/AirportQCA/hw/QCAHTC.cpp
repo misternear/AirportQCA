@@ -37,7 +37,10 @@ struct __attribute__((packed)) htc_setup_complete_extended {
     u8 reserved[3];
 };
 
-QCAHTC::QCAHTC(QCAPCIDevice *pci) : fPci(pci), fCreditSize(0)
+QCAHTC::QCAHTC(QCAPCIDevice *pci)
+    : fPci(pci), fCreditSize(0), fTotalCredits(0),
+      fTxScratch(static_cast<u8 *>(IOMalloc(HTC_FRAME_MAX))),
+      fRxScratch(static_cast<u8 *>(IOMalloc(HTC_FRAME_MAX)))
 {
     memset(fCredits, 0, sizeof(fCredits));
     memset(fConnected, 0, sizeof(fConnected));
@@ -47,12 +50,50 @@ QCAHTC::QCAHTC(QCAPCIDevice *pci) : fPci(pci), fCreditSize(0)
     memset(fPipeIn, 0, sizeof(fPipeIn));
     memset(fSequence, 0, sizeof(fSequence));
     memset(fPendingCount, 0, sizeof(fPendingCount));
+    for (u32 i = 0; i < ATH10K_HTC_EP_COUNT; ++i) {
+        fPending[i] = static_cast<PendingFrame *>(IOMalloc(sizeof(PendingFrame) * HTC_PENDING_SLOTS));
+        if (fPending[i]) memset(fPending[i], 0, sizeof(PendingFrame) * HTC_PENDING_SLOTS);
+    }
 }
 
-QCAHTC::~QCAHTC() {}
+QCAHTC::~QCAHTC()
+{
+    for (u32 i = 0; i < ATH10K_HTC_EP_COUNT; ++i) {
+        if (fPending[i]) {
+            IOFree(fPending[i], sizeof(PendingFrame) * HTC_PENDING_SLOTS);
+            fPending[i] = nullptr;
+        }
+    }
+    if (fTxScratch) {
+        IOFree(fTxScratch, HTC_FRAME_MAX);
+        fTxScratch = nullptr;
+    }
+    if (fRxScratch) {
+        IOFree(fRxScratch, HTC_FRAME_MAX);
+        fRxScratch = nullptr;
+    }
+}
+
+void QCAHTC::reset()
+{
+    memset(fCredits, 0, sizeof(fCredits));
+    memset(fConnected, 0, sizeof(fConnected));
+    memset(fService, 0, sizeof(fService));
+    memset(fMaxMessage, 0, sizeof(fMaxMessage));
+    memset(fPipeOut, 0, sizeof(fPipeOut));
+    memset(fPipeIn, 0, sizeof(fPipeIn));
+    memset(fSequence, 0, sizeof(fSequence));
+    memset(fPendingCount, 0, sizeof(fPendingCount));
+    for (u32 i = 0; i < ATH10K_HTC_EP_COUNT; ++i) {
+        if (fPending[i]) memset(fPending[i], 0, sizeof(PendingFrame) * HTC_PENDING_SLOTS);
+    }
+    fCreditSize = 0;
+    fTotalCredits = 0;
+}
 
 bool QCAHTC::init()
 {
+    reset();
     QCACopyEngine *ce = fPci->getCopyEngine();
     if (!ce) return false;
     u8 frame[256];
@@ -74,7 +115,10 @@ bool QCAHTC::init()
         return false;
     }
     fCreditSize = le16_to_cpu(ready->creditSize);
-    if (!fCreditSize || !le16_to_cpu(ready->credits) || ready->maxEndpoints > ATH10K_HTC_EP_COUNT) {
+    fTotalCredits = le16_to_cpu(ready->credits);
+    fPci->setDiagProp("QCAHtcCreds", fTotalCredits);
+    fPci->setDiagProp("QCAHtcCredSz", fCreditSize);
+    if (!fCreditSize || !fTotalCredits || ready->maxEndpoints > ATH10K_HTC_EP_COUNT) {
         qca_err("Invalid HTC_READY resources");
         return false;
     }
@@ -83,7 +127,7 @@ bool QCAHTC::init()
     fPipeOut[ATH10K_HTC_EP_0] = 0;
     fPipeIn[ATH10K_HTC_EP_0] = 1;
     qca_info("HTC_READY: credits %u, credit size %u, endpoints %u",
-             le16_to_cpu(ready->credits), fCreditSize, ready->maxEndpoints);
+             fTotalCredits, fCreditSize, ready->maxEndpoints);
     return true;
 }
 
@@ -100,11 +144,14 @@ bool QCAHTC::connectService(u8 requestedEndpoint, u16 serviceId)
     struct htc_connect_request *body = (struct htc_connect_request *)(control + 1);
     transport->eid = ATH10K_HTC_EP_0;
     transport->len = cpu_to_le16(sizeof(*control) + sizeof(*body));
+    transport->control1 = fSequence[ATH10K_HTC_EP_0]++;
     control->messageId = cpu_to_le16(HTC_MSG_CONNECT_SERVICE);
     body->serviceId = cpu_to_le16(serviceId);
-    body->flags = cpu_to_le16(HTC_CONN_RECV_ALLOC_1_4 |
-        (serviceId == ATH10K_SERVICE_WMI_CONTROL ? 0 : HTC_CONN_DISABLE_CREDIT_FLOW));
-    if (ce->send(0, request, sizeof(request)) != 0) return false;
+    const u16 wmiRecvAlloc = (u16)(((fTotalCredits && fTotalCredits <= 255) ? fTotalCredits : 32) << 8);
+    body->flags = cpu_to_le16(serviceId == ATH10K_SERVICE_WMI_CONTROL
+        ? wmiRecvAlloc
+        : HTC_CONN_DISABLE_CREDIT_FLOW);
+    if (ce->send(0, request, sizeof(request), 0) != 0) return false;
 
     u8 response[256];
     u32 responseLength = sizeof(response);
@@ -127,6 +174,10 @@ bool QCAHTC::connectService(u8 requestedEndpoint, u16 serviceId)
     fConnected[requestedEndpoint] = true;
     fService[requestedEndpoint] = serviceId;
     fMaxMessage[requestedEndpoint] = le16_to_cpu(rb->maxMessageSize);
+    if (serviceId == ATH10K_SERVICE_WMI_CONTROL)
+        fPci->setDiagProp("QCAHtcWmiMax", fMaxMessage[requestedEndpoint]);
+    else if (serviceId == ATH10K_SERVICE_HTT_DATA)
+        fPci->setDiagProp("QCAHtcHttMax", fMaxMessage[requestedEndpoint]);
 
     /* The Copy Engine pipes of a service are not a host-side constant:
        they come from the same service-to-pipe table that the host
@@ -140,7 +191,7 @@ bool QCAHTC::connectService(u8 requestedEndpoint, u16 serviceId)
     }
     fPipeOut[requestedEndpoint] = ulPipe;
     fPipeIn[requestedEndpoint] = dlPipe;
-    fCredits[requestedEndpoint] = 32;
+    fCredits[requestedEndpoint] = fTotalCredits ? fTotalCredits : 32;
     qca_info("HTC service 0x%04x connected at endpoint %u (ul ce%u dl ce%u)",
              serviceId, requestedEndpoint, ulPipe, dlPipe);
     return true;
@@ -152,43 +203,46 @@ bool QCAHTC::start()
     struct ath10k_htc_hdr *transport = (struct ath10k_htc_hdr *)request;
     struct htc_control_header *control = (struct htc_control_header *)(request + sizeof(*transport));
     transport->eid = ATH10K_HTC_EP_0;
-    transport->len = cpu_to_le16(sizeof(*control));
+    transport->control1 = fSequence[ATH10K_HTC_EP_0]++;
     control->messageId = cpu_to_le16(HTC_MSG_SETUP_COMPLETE_EX);
     transport->len = cpu_to_le16(sizeof(*control) + sizeof(struct htc_setup_complete_extended));
     struct htc_setup_complete_extended *extended = (struct htc_setup_complete_extended *)(control + 1);
     extended->flags = 0;
-    extended->maxMessagesPerBundle = 1;
+    extended->maxMessagesPerBundle = 0;
     QCACopyEngine *ce = fPci->getCopyEngine();
-    return ce && ce->send(0, request, sizeof(request)) == 0;
+    return ce && ce->send(0, request, sizeof(request), 0) == 0;
 }
 
 int QCAHTC::send(u8 epId, void *buf, u32 len)
 {
     if (epId >= ATH10K_HTC_EP_COUNT || !fConnected[epId] || !buf ||
-        len > fMaxMessage[epId]) return -1;
-    u8 frame[4096];
-    if (len + sizeof(struct ath10k_htc_hdr) > sizeof(frame)) return -1;
-    struct ath10k_htc_hdr *header = (struct ath10k_htc_hdr *)frame;
+        len > fMaxMessage[epId] || !fTxScratch) return -1;
+    if (len + sizeof(struct ath10k_htc_hdr) > HTC_FRAME_MAX) return -1;
+    struct ath10k_htc_hdr *header = (struct ath10k_htc_hdr *)fTxScratch;
     memset(header, 0, sizeof(*header));
     header->eid = epId;
+    header->flags = (epId == ATH10K_HTC_EP_1) ? ATH10K_HTC_FLAG_NEED_CREDIT_UPDATE : 0;
     header->len = cpu_to_le16(len);
     header->control1 = fSequence[epId]++;
-    memcpy(frame + sizeof(*header), buf, len);
+    memcpy(fTxScratch + sizeof(*header), buf, len);
     QCACopyEngine *ce = fPci->getCopyEngine();
-    return ce ? ce->send(fPipeOut[epId], frame, len + sizeof(*header)) : -1;
+    return ce ? ce->send(fPipeOut[epId], fTxScratch, len + sizeof(*header), (u16)(epId << 2)) : -1;
 }
 
 /* Queue a frame that arrived on an endpoint's Copy Engine but carries
    the endpoint id of a different endpoint. */
 bool QCAHTC::queuePending(u8 eid, const u8 *frame, u32 frameLength)
 {
-    if (eid >= ATH10K_HTC_EP_COUNT) return false;
+    if (eid >= ATH10K_HTC_EP_COUNT || !fPending[eid]) return false;
     if (fPendingCount[eid] >= HTC_PENDING_SLOTS) return false;
 
     const struct ath10k_htc_hdr *header = (const struct ath10k_htc_hdr *)frame;
     if (frameLength < sizeof(*header)) return false;
     u32 payloadLength = le16_to_cpu(header->len);
     if (payloadLength > frameLength - sizeof(*header)) return false;
+    u32 trailer = (header->flags & 0x02U) ? header->control0 : 0;
+    if (trailer > payloadLength) return false;
+    payloadLength -= trailer;
     if (payloadLength > HTC_FRAME_MAX - sizeof(*header)) return false;
 
     PendingFrame &slot = fPending[eid][fPendingCount[eid]];
@@ -201,7 +255,7 @@ bool QCAHTC::queuePending(u8 eid, const u8 *frame, u32 frameLength)
 /* Hand a queued frame to its endpoint. */
 bool QCAHTC::takePending(u8 eid, void *buf, u32 *len)
 {
-    if (eid >= ATH10K_HTC_EP_COUNT || fPendingCount[eid] == 0) return false;
+    if (eid >= ATH10K_HTC_EP_COUNT || !fPending[eid] || fPendingCount[eid] == 0) return false;
 
     PendingFrame &slot = fPending[eid][0];
     if (slot.len > *len) return false;
@@ -217,12 +271,11 @@ bool QCAHTC::takePending(u8 eid, void *buf, u32 *len)
 
 int QCAHTC::recv(u8 epId, void *buf, u32 *len)
 {
-    if (epId >= ATH10K_HTC_EP_COUNT || !fConnected[epId] || !buf || !len) return -1;
+    if (epId >= ATH10K_HTC_EP_COUNT || !fConnected[epId] || !buf || !len || !fRxScratch) return -1;
 
     /* A frame that was already received for this endpoint. */
     if (takePending(epId, buf, len)) return 0;
 
-    u8 frame[HTC_FRAME_MAX];
     QCACopyEngine *ce = fPci->getCopyEngine();
     if (!ce) return -1;
 
@@ -230,21 +283,28 @@ int QCAHTC::recv(u8 epId, void *buf, u32 *len)
        family the HTT data and the HTC control endpoint share CE1), so
        a frame for another endpoint is queued for its owner instead of
        being dropped. */
-    for (int attempt = 0; attempt <= HTC_PENDING_SLOTS; ++attempt) {
-        u32 frameLength = sizeof(frame);
-        if (ce->recv(fPipeIn[epId], frame, &frameLength) != 0) return -1;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        u32 frameLength = HTC_FRAME_MAX;
+        if (ce->recv(fPipeIn[epId], fRxScratch, &frameLength) != 0) return -1;
         if (frameLength < sizeof(struct ath10k_htc_hdr)) return -1;
 
-        struct ath10k_htc_hdr *header = (struct ath10k_htc_hdr *)frame;
+        struct ath10k_htc_hdr *header = (struct ath10k_htc_hdr *)fRxScratch;
         if (header->eid == epId) {
             u32 payloadLength = le16_to_cpu(header->len);
-            if (payloadLength > frameLength - sizeof(*header) || payloadLength > *len) return -1;
-            memcpy(buf, frame + sizeof(*header), payloadLength);
+            if (payloadLength > frameLength - sizeof(*header)) return -1;
+            u32 trailer = (header->flags & 0x02U) ? header->control0 : 0;
+            if (trailer > payloadLength) return -1;
+            payloadLength -= trailer;
+            if (payloadLength > *len) return -1;
+            memcpy(buf, fRxScratch + sizeof(*header), payloadLength);
             *len = payloadLength;
             return 0;
         }
+        if (header->eid == ATH10K_HTC_EP_0) {
+            continue; /* unsolicited HTC control/credit update after startup */
+        }
 
-        if (!queuePending(header->eid, frame, frameLength)) return -1;
+        if (!queuePending(header->eid, fRxScratch, frameLength)) return -1;
     }
     return -1;
 }

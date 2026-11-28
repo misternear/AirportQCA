@@ -26,6 +26,7 @@ public:
     QCAHTC(QCAPCIDevice *pci);
     ~QCAHTC();
 
+    void reset();
     bool init();
     bool connectService(u8 epId, u16 serviceId);
     bool start();
@@ -58,9 +59,12 @@ private:
     u8 fPipeIn[ATH10K_HTC_EP_COUNT];
     u8 fSequence[ATH10K_HTC_EP_COUNT];
     u16 fCreditSize;
+    u16 fTotalCredits;
 
-    PendingFrame fPending[ATH10K_HTC_EP_COUNT][HTC_PENDING_SLOTS];
+    PendingFrame *fPending[ATH10K_HTC_EP_COUNT];
     u8 fPendingCount[ATH10K_HTC_EP_COUNT];
+    u8 *fTxScratch;
+    u8 *fRxScratch;
 };
 
 #endif /* _QCA_HTC_HPP_ */

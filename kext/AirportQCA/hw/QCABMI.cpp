@@ -49,6 +49,7 @@ int QCABMI::exchangeMessage(const void *req, u32 reqLen, void *resp, u32 *respLe
         }
         qca_err("Timed out waiting for BMI response on CE1");
         fPci->setDiagStr("QCABmiFail", "recv");
+        fPci->setDiagProp("QCABmiCe1DstRd", fPci->read32(CE1_BASE_ADDRESS + CE_DST_RD_INDEX_OFFSET));
         return -1;
     }
 
@@ -63,18 +64,36 @@ int QCABMI::getTargetInfo(struct bmi_target_info *info)
         __le32 cmd;
     } req;
 
-    struct {
-        __le32 version;
-        __le32 type;
+    union {
+        struct {
+            __le32 len;
+            __le32 version;
+            __le32 type;
+        } ext;
+        struct {
+            __le32 version;
+            __le32 type;
+        } legacy;
     } resp;
 
     req.cmd = cpu_to_le32(BMI_GET_TARGET_INFO);
     u32 respLen = sizeof(resp);
 
     int ret = exchangeMessage(&req, sizeof(req), &resp, &respLen);
-    if (ret == 0 && respLen >= sizeof(resp)) {
-        info->version = le32_to_cpu(resp.version);
-        info->type = le32_to_cpu(resp.type);
+    fPci->setDiagProp("QCABmiInfoLen", respLen);
+    if (ret == 0 && respLen >= sizeof(resp.ext)) {
+        info->version = le32_to_cpu(resp.ext.version);
+        info->type = le32_to_cpu(resp.ext.type);
+        fPci->setDiagProp("QCABmiTargetVer", info->version);
+        fPci->setDiagProp("QCABmiTargetType", info->type);
+        qca_info("BMI target info (ext): version = 0x%08x, type = 0x%08x", info->version, info->type);
+        return 0;
+    }
+    if (ret == 0 && respLen >= sizeof(resp.legacy)) {
+        info->version = le32_to_cpu(resp.legacy.version);
+        info->type = le32_to_cpu(resp.legacy.type);
+        fPci->setDiagProp("QCABmiTargetVer", info->version);
+        fPci->setDiagProp("QCABmiTargetType", info->type);
         qca_info("BMI target info: version = 0x%08x, type = 0x%08x", info->version, info->type);
         return 0;
     }

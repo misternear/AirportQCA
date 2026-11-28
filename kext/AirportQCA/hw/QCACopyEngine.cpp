@@ -43,6 +43,7 @@ QCACopyEngine::~QCACopyEngine()
 
 bool QCACopyEngine::initPipes()
 {
+    quiescePipes();
     qca_info("Initializing Copy Engine pipes with QCA9377 overrides");
 
     for (int i = 0; i < CE_COUNT; i++) {
@@ -55,61 +56,71 @@ bool QCACopyEngine::initPipes()
         pipe.destEntries = cfg.destEntries;
         pipe.maxBufSize = cfg.maxBufSize;
 
-        /* Allocate Source Ring if entries > 0 */
+        /* Allocate Source Ring if entries > 0 (reuse across sleep/wake) */
         if (pipe.srcEntries > 0) {
             size_t ringSize = pipe.srcEntries * sizeof(struct ce_desc);
-            pipe.srcRingMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                kernel_task,
-                kIODirectionInOut | kIOMemoryHostPhysicallyContiguous,
-                ringSize,
-                0x00000000FFFFFFFFULL /* 32-bit DMA Mask */
-            );
             if (!pipe.srcRingMem) {
-                qca_err("Failed to allocate CE%d SRC ring", i);
-                return false;
+                pipe.srcRingMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                    kernel_task,
+                    kIODirectionInOut | kIOMemoryHostPhysicallyContiguous,
+                    ringSize,
+                    0x00000000FFFFFFFFULL /* 32-bit DMA Mask */
+                );
+                if (!pipe.srcRingMem || pipe.srcRingMem->prepare() != kIOReturnSuccess) {
+                    if (pipe.srcRingMem) { pipe.srcRingMem->release(); pipe.srcRingMem = nullptr; }
+                    qca_err("Failed to allocate CE%d SRC ring", i);
+                    return false;
+                }
+                pipe.srcRing = (struct ce_desc*)pipe.srcRingMem->getBytesNoCopy();
+                u64 dmaAddr = 0;
+                if (!pipe.srcRing || !fPci->mapDmaBuffer(pipe.srcRingMem, &pipe.srcRingCmd, &dmaAddr)) return false;
+                pipe.srcRingPhys = dmaAddr;
             }
-            pipe.srcRingMem->prepare();
-            pipe.srcRing = (struct ce_desc*)pipe.srcRingMem->getBytesNoCopy();
-            pipe.srcRingPhys = pipe.srcRingMem->getPhysicalAddress();
-            if (pipe.srcRingPhys > 0xffffffffULL) return false;
             memset(pipe.srcRing, 0, ringSize);
-            /* The CE descriptors must carry the address the device sees
-               on the bus. This is an Intel host without a PCIe IOMMU, so
-               the CPU physical address is the bus address; the value is
-               recorded so a mismatch is visible in the next boot. */
+            fPci->syncDmaBuffer(pipe.srcRingCmd, 0, ringSize, true);
             fPci->setDiagProp("QCACeSrcPhys", (u32)pipe.srcRingPhys);
         }
 
-        /* Allocate Destination Ring if entries > 0 */
+        /* Allocate Destination Ring & Buffers if entries > 0 (reuse across sleep/wake) */
         if (pipe.destEntries > 0) {
             size_t ringSize = pipe.destEntries * sizeof(struct ce_desc);
-            pipe.dstRingMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                kernel_task,
-                kIODirectionInOut | kIOMemoryHostPhysicallyContiguous,
-                ringSize,
-                0x00000000FFFFFFFFULL
-            );
             if (!pipe.dstRingMem) {
-                qca_err("Failed to allocate CE%d DST ring", i);
-                return false;
+                pipe.dstRingMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                    kernel_task,
+                    kIODirectionInOut | kIOMemoryHostPhysicallyContiguous,
+                    ringSize,
+                    0x00000000FFFFFFFFULL
+                );
+                if (!pipe.dstRingMem || pipe.dstRingMem->prepare() != kIOReturnSuccess) {
+                    if (pipe.dstRingMem) { pipe.dstRingMem->release(); pipe.dstRingMem = nullptr; }
+                    qca_err("Failed to allocate CE%d DST ring", i);
+                    return false;
+                }
+                pipe.dstRing = (struct ce_desc*)pipe.dstRingMem->getBytesNoCopy();
+                u64 dstDmaAddr = 0;
+                if (!pipe.dstRing || !fPci->mapDmaBuffer(pipe.dstRingMem, &pipe.dstRingCmd, &dstDmaAddr)) return false;
+                pipe.dstRingPhys = dstDmaAddr;
             }
-            pipe.dstRingMem->prepare();
-            pipe.dstRing = (struct ce_desc*)pipe.dstRingMem->getBytesNoCopy();
-            pipe.dstRingPhys = pipe.dstRingMem->getPhysicalAddress();
-            if (pipe.dstRingPhys > 0xffffffffULL) return false;
             memset(pipe.dstRing, 0, ringSize);
+            fPci->syncDmaBuffer(pipe.dstRingCmd, 0, ringSize, true);
             fPci->setDiagProp("QCACeDstPhys", (u32)pipe.dstRingPhys);
 
             size_t buffersSize = (size_t)pipe.destEntries * pipe.maxBufSize;
-            pipe.dstBufferMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                kernel_task, kIODirectionInOut | kIOMemoryHostPhysicallyContiguous,
-                buffersSize, 0x00000000FFFFFFFFULL);
-            if (!pipe.dstBufferMem) return false;
-            if (pipe.dstBufferMem->prepare() != kIOReturnSuccess) return false;
-            pipe.dstBuffer = (UInt8 *)pipe.dstBufferMem->getBytesNoCopy();
-            pipe.dstBufferPhys = pipe.dstBufferMem->getPhysicalAddress();
-            if (!pipe.dstBuffer || pipe.dstBufferPhys + buffersSize > 0x100000000ULL) return false;
+            if (!pipe.dstBufferMem) {
+                pipe.dstBufferMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                    kernel_task, kIODirectionInOut | kIOMemoryHostPhysicallyContiguous,
+                    buffersSize, 0x00000000FFFFFFFFULL);
+                if (!pipe.dstBufferMem || pipe.dstBufferMem->prepare() != kIOReturnSuccess) {
+                    if (pipe.dstBufferMem) { pipe.dstBufferMem->release(); pipe.dstBufferMem = nullptr; }
+                    return false;
+                }
+                pipe.dstBuffer = (UInt8 *)pipe.dstBufferMem->getBytesNoCopy();
+                u64 bufDmaAddr = 0;
+                if (!pipe.dstBuffer || !fPci->mapDmaBuffer(pipe.dstBufferMem, &pipe.dstBufferCmd, &bufDmaAddr)) return false;
+                pipe.dstBufferPhys = bufDmaAddr;
+            }
             memset(pipe.dstBuffer, 0, buffersSize);
+            fPci->syncDmaBuffer(pipe.dstBufferCmd, 0, buffersSize, true);
             fPci->setDiagProp("QCACeBufPhys", (u32)pipe.dstBufferPhys);
         }
 
@@ -193,9 +204,13 @@ void QCACopyEngine::startPipes()
                     pipe.dstRing[n].flags = 0;
                 }
                 OSSynchronizeIO();
+                fPci->syncDmaBuffer(pipe.dstRingCmd, 0, pipe.destEntries * sizeof(struct ce_desc), true);
                 pipe.dstWrIdx = postCount;
                 fPci->write32(base + CE_DST_WR_INDEX_OFFSET, pipe.dstWrIdx);
             }
+        }
+        if (pipe.srcEntries && pipe.srcRingCmd) {
+            fPci->syncDmaBuffer(pipe.srcRingCmd, 0, pipe.srcEntries * sizeof(struct ce_desc), true);
         }
         fPci->write32(base + CE_SRC_WR_INDEX_OFFSET, 0);
 
@@ -215,35 +230,75 @@ void QCACopyEngine::startPipes()
     }
 }
 
+void QCACopyEngine::quiescePipes()
+{
+    for (int i = 0; i < CE_COUNT; i++) {
+        CEPipe &pipe = fPipes[i];
+        releasePending(pipe);
+        if (pipe.srcRing && pipe.srcEntries) {
+            size_t ringSize = pipe.srcEntries * sizeof(struct ce_desc);
+            memset(pipe.srcRing, 0, ringSize);
+            fPci->syncDmaBuffer(pipe.srcRingCmd, 0, ringSize, true);
+        }
+        if (pipe.dstRing && pipe.destEntries) {
+            size_t ringSize = pipe.destEntries * sizeof(struct ce_desc);
+            memset(pipe.dstRing, 0, ringSize);
+            fPci->syncDmaBuffer(pipe.dstRingCmd, 0, ringSize, true);
+        }
+        if (pipe.dstBuffer && pipe.destEntries && pipe.maxBufSize) {
+            size_t buffersSize = (size_t)pipe.destEntries * pipe.maxBufSize;
+            memset(pipe.dstBuffer, 0, buffersSize);
+            fPci->syncDmaBuffer(pipe.dstBufferCmd, 0, buffersSize, true);
+        }
+        pipe.srcWrIdx = 0;
+        pipe.srcRdIdx = 0;
+        pipe.dstWrIdx = 0;
+        pipe.dstRdIdx = 0;
+    }
+}
+
 void QCACopyEngine::stopPipes()
 {
     for (int i = 0; i < CE_COUNT; i++) {
         CEPipe &pipe = fPipes[i];
+        fPci->unmapDmaBuffer(&pipe.pendingDmaCmd);
         if (pipe.pendingDma) {
             pipe.pendingDma->complete();
             pipe.pendingDma->release();
             pipe.pendingDma = nullptr;
         }
+        fPci->unmapDmaBuffer(&pipe.srcRingCmd);
         if (pipe.srcRingMem) {
             pipe.srcRingMem->complete();
             pipe.srcRingMem->release();
             pipe.srcRingMem = nullptr;
         }
+        fPci->unmapDmaBuffer(&pipe.dstRingCmd);
         if (pipe.dstRingMem) {
             pipe.dstRingMem->complete();
             pipe.dstRingMem->release();
             pipe.dstRingMem = nullptr;
         }
+        fPci->unmapDmaBuffer(&pipe.dstBufferCmd);
         if (pipe.dstBufferMem) {
             pipe.dstBufferMem->complete();
             pipe.dstBufferMem->release();
             pipe.dstBufferMem = nullptr;
-            pipe.dstBuffer = nullptr;
         }
+        pipe.srcRing = nullptr;
+        pipe.dstRing = nullptr;
+        pipe.dstBuffer = nullptr;
+        pipe.srcRingPhys = 0;
+        pipe.dstRingPhys = 0;
+        pipe.dstBufferPhys = 0;
+        pipe.srcWrIdx = 0;
+        pipe.srcRdIdx = 0;
+        pipe.dstWrIdx = 0;
+        pipe.dstRdIdx = 0;
     }
 }
 
-int QCACopyEngine::send(u32 pipeId, void *buf, u32 len)
+int QCACopyEngine::send(u32 pipeId, void *buf, u32 len, u16 flags)
 {
     if (pipeId >= CE_COUNT || !buf || !len) return -1;
     CEPipe &pipe = fPipes[pipeId];
@@ -261,52 +316,71 @@ int QCACopyEngine::send(u32 pipeId, void *buf, u32 len)
         return -1;
     }
     memcpy(dma->getBytesNoCopy(), buf, len);
-    dma_addr_t paddr = dma->getPhysicalAddress();
-    if (paddr > 0xffffffffULL) { dma->complete(); dma->release(); return -1; }
+    IODMACommand *dmaCmd = nullptr;
+    u64 paddr = 0;
+    if (!fPci->mapDmaBuffer(dma, &dmaCmd, &paddr)) { dma->complete(); dma->release(); return -1; }
+    fPci->syncDmaBuffer(dmaCmd, 0, len, true);
 
     const u32 base = pipe.baseOffset;
     const u32 mask = pipe.srcEntries - 1;
     const u32 next = (pipe.srcWrIdx + 1) & mask;
     int timeout = 1000;
-    while (next == (fPci->read32(base + CE_SRC_RD_INDEX_OFFSET) & mask) && timeout-- > 0)
+    while (timeout > 0) {
+        u32 curRd = fPci->read32(base + CE_SRC_RD_INDEX_OFFSET);
+        if (curRd == 0xFFFFFFFF) { timeout = 0; break; }
+        if (next != (curRd & mask)) break;
         qca_mdelay(1);
+        timeout--;
+    }
     if (timeout <= 0) {
         fPci->setDiagProp("QCACeSendFull", pipe.srcWrIdx);
+        fPci->setDiagProp("QCACeStallPipe", pipeId);
+        fPci->unmapDmaBuffer(&dmaCmd);
         dma->complete(); dma->release(); return -1;
     }
 
     struct ce_desc &desc = pipe.srcRing[pipe.srcWrIdx];
     desc.addr = cpu_to_le32((u32)paddr);
     desc.nbytes = cpu_to_le16((u16)len);
-    /* ath10k fills the descriptor metadata field with the transfer id;
-       BMI uses transfer id -1, i.e. all metadata bits set. */
-    desc.flags = cpu_to_le16((u16)CE_DESC_META_DATA_BMI);
+    desc.flags = cpu_to_le16(flags);
     OSSynchronizeIO();
+    fPci->syncDmaBuffer(pipe.srcRingCmd, 0, pipe.srcEntries * sizeof(struct ce_desc), true);
     pipe.srcWrIdx = next;
     fPci->write32(base + CE_SRC_WR_INDEX_OFFSET, next);
 
     /* Wait for the Copy Engine to fetch the descriptor. */
     timeout = 1000;
     u32 rdIdx = fPci->read32(base + CE_SRC_RD_INDEX_OFFSET);
-    while ((rdIdx & mask) != next && timeout-- > 0) {
+    while (rdIdx != 0xFFFFFFFF && (rdIdx & mask) != next && timeout-- > 0) {
         qca_mdelay(1);
         rdIdx = fPci->read32(base + CE_SRC_RD_INDEX_OFFSET);
     }
     if (timeout <= 0) {
         fPci->setDiagProp("QCACeSendStall", rdIdx);
         fPci->setDiagProp("QCACeSendWr", next);
+        fPci->setDiagProp("QCACeStallPipe", pipeId);
+        fPci->setDiagProp("QCACeStallCtrl1", fPci->read32(base + CE_CTRL1_OFFSET));
+        fPci->setDiagProp("QCACeStallSrcBase", fPci->read32(base + CE_SRC_RING_BASE_ADDR_OFFSET));
+        fPci->setDiagProp("QCACeStallSrcSz", fPci->read32(base + CE_SRC_RING_SZ_OFFSET));
+        fPci->setDiagProp("QCACeStallHostIS", fPci->read32(base + CE_WM_STATUS_OFFSET));
+        fPci->setDiagProp("QCACeStallMiscIE", fPci->read32(base + CE_MISC_IE_OFFSET));
+        fPci->setDiagProp("QCAStallFwInd", fPci->read32(FW_INDICATOR_ADDRESS));
+        fPci->setDiagProp("QCAStallIntrCause", fPci->read32(SOC_CORE_BASE_ADDRESS + PCIE_INTR_CAUSE_ADDRESS));
+        fPci->unmapDmaBuffer(&dmaCmd);
         dma->complete(); dma->release(); return -1;
     }
 
     /* Keep the buffer alive until the next transfer: the Copy Engine
        may still be reading it when this call returns. */
     pipe.pendingDma = dma;
+    pipe.pendingDmaCmd = dmaCmd;
     fPci->setDiagProp("QCACeSendOk", next);
     return 0;
 }
 
 void QCACopyEngine::releasePending(CEPipe &pipe)
 {
+    fPci->unmapDmaBuffer(&pipe.pendingDmaCmd);
     if (pipe.pendingDma) {
         pipe.pendingDma->complete();
         pipe.pendingDma->release();
@@ -423,8 +497,9 @@ int QCACopyEngine::diagReadMem(u32 targetAddr, void *buf, u32 len)
     if (dma->prepare() != kIOReturnSuccess) { dma->release(); return -1; }
 
     UInt8 *data = (UInt8 *)dma->getBytesNoCopy();
-    dma_addr_t phys = dma->getPhysicalAddress();
-    if (!data || phys > 0xffffffffULL) {
+    IODMACommand *dmaCmd = nullptr;
+    u64 phys = 0;
+    if (!data || !fPci->mapDmaBuffer(dma, &dmaCmd, &phys)) {
         dma->complete(); dma->release(); return -1;
     }
     memset(data, 0, len);
@@ -436,6 +511,7 @@ int QCACopyEngine::diagReadMem(u32 targetAddr, void *buf, u32 len)
     if (ret == 0) ret = diagWaitRecv(len);
     if (ret == 0) memcpy(buf, data, len);
 
+    fPci->unmapDmaBuffer(&dmaCmd);
     dma->complete();
     dma->release();
     return ret;
@@ -458,8 +534,9 @@ int QCACopyEngine::diagWriteMem(u32 targetAddr, const void *buf, u32 len)
     if (dma->prepare() != kIOReturnSuccess) { dma->release(); return -1; }
 
     UInt8 *data = (UInt8 *)dma->getBytesNoCopy();
-    dma_addr_t phys = dma->getPhysicalAddress();
-    if (!data || phys > 0xffffffffULL) {
+    IODMACommand *dmaCmd = nullptr;
+    u64 phys = 0;
+    if (!data || !fPci->mapDmaBuffer(dma, &dmaCmd, &phys)) {
         dma->complete(); dma->release(); return -1;
     }
     memcpy(data, buf, len);
@@ -471,6 +548,7 @@ int QCACopyEngine::diagWriteMem(u32 targetAddr, const void *buf, u32 len)
     if (ret == 0) ret = diagSendRaw((u32)phys, len, 0);
     if (ret == 0) ret = diagWaitRecv(len);
 
+    fPci->unmapDmaBuffer(&dmaCmd);
     dma->complete();
     dma->release();
     return ret;
@@ -510,5 +588,6 @@ int QCACopyEngine::recv(u32 pipeId, void *buf, u32 *len)
     OSSynchronizeIO();
     pipe.dstWrIdx = (write + 1) % pipe.destEntries;
     fPci->write32(base + CE_DST_WR_INDEX_OFFSET, pipe.dstWrIdx);
+    if (received > copyLen) fPci->setDiagProp("QCACeRecvTrunc", received);
     return received <= copyLen ? 0 : -1;
 }
