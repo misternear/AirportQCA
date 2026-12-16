@@ -70,7 +70,7 @@ cd kext
 make clean all
 ```
 
-The output is `build/AirportQCA.kext`, checked automatically by `make verify`.
+The output is `build/AirportQCA.kext` at the repository root (i.e. `../build/AirportQCA.kext` relative to `kext/`), checked automatically by `make verify`.
 
 | Variable | Default | Description |
 |---|---|---|
